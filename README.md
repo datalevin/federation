@@ -65,6 +65,16 @@ options:
 clojure -Sdeps '{:aliases {:repl {:main-opts ["-r"]}}}' -M:test:repl
 ```
 
+## Tests
+
+After compiling Datalevin's Java classes, run the default suite against a
+disposable PostgreSQL database. The integration tests create and drop schemas
+and roles, so the test account needs permission to do both.
+
+```sh
+POSTGRES_TEST_URL='jdbc:postgresql://localhost:5432/federation_test?user=postgres' clojure -M:test
+```
+
 ## Join GitHub issues with local priorities
 
 First, declare the repository and fields you want to query, then create a source

@@ -13,8 +13,11 @@
                        datalevin.federation.file-test
                        datalevin.federation.github-test
                        datalevin.federation.postgres-test
+                       datalevin.federation.postgres-integration-test
                        datalevin.federation.postgres-job-test
+                       datalevin.federation.postgres-job-integration-test
                        datalevin.federation.postgres-job-suite-test
+                       datalevin.federation.postgres-job-suite-integration-test
                        datalevin.federation.job-competitors-test
                        datalevin.federation.job-progress-test
                        datalevin.federation.workflow-test
