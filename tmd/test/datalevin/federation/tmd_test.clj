@@ -6,7 +6,8 @@
             [tech.v3.dataset :as ds]
             [tech.v3.datatype :as dtype])
   (:import [java.time Instant]
-           [java.util Date]))
+           [java.util Date]
+           [org.roaringbitmap RoaringBitmap]))
 
 (def ^:private definition
   {:source-instance-id #uuid "33dd083e-7df8-4fe5-bda1-9d8c8649e6b6"
@@ -59,22 +60,44 @@
         (is (= entity (d/q query reopened ["a" 42]))))
       (finally (d/close conn)))))
 
-(deftest snapshots-own-mutable-columns-and-output-values
+(deftest queries-read-dataset-columns-on-demand
+  (let [reads (atom 0)
+        scores (dtype/make-reader :float64 3 (do (swap! reads inc) (double idx)))
+        dataset (ds/new-dataset [(ds/new-column :id [1 2 3])
+                                 (ds/new-column :score scores {} (RoaringBitmap.))])
+        declaration (assoc definition :attributes {:person/score {:column :score :type :double}})
+        _ (reset! reads 0)
+        provider (source dataset declaration)]
+    (is (= #{[1] [2] [3]} (d/q '[:find ?id :in $s :where [$s _ :person/id ?id]] provider)))
+    (is (zero? @reads))
+    (is (= #{[0.0] [1.0] [2.0]}
+           (d/q '{:find [?score] :in [$s] :where [[$s _ :person/score ?score]]
+                  :query-source {:limits {:batch-rows 1}}} provider)))
+    (is (= 3 @reads))))
+
+(deftest dataset-scan-returns-owned-values
   (let [payload (byte-array [1 2 3])
-        dataset (ds/new-dataset [(ds/new-column :id (long-array [1]))
+        dataset (ds/new-dataset [(ds/new-column :id [1])
                                  (ds/new-column :payload (object-array [payload]))])
         declaration (assoc definition :attributes {:person/payload {:column :payload :type :bytes}})
         provider (source dataset declaration)
-        ids '[:find ?id . :in $s :where [$s _ :person/id ?id]]
-        bytes '[:find ?payload . :in $s :where [$s _ :person/payload ?payload]]]
-    (dtype/set-value! (ds/column dataset :id) 0 2)
-    (is (= 2 (first (ds/column dataset :id))))
-    (aset-byte payload 0 (byte 9))
-    (is (= 1 (d/q ids provider)))
-    (let [^bytes returned (d/q bytes provider)]
-      (is (= [1 2 3] (vec returned)))
-      (aset-byte returned 1 (byte 9))
-      (is (= [1 2 3] (vec (d/q bytes provider)))))))
+        query '[:find ?payload . :in $s :where [$s _ :person/payload ?payload]]
+        ^bytes returned (d/q query provider)]
+    (is (= [1 2 3] (vec returned)))
+    (aset-byte returned 0 (byte 9))
+    (is (= [1 2 3] (vec payload)))
+    (is (= [1 2 3] (vec (d/q query provider))))))
+
+(deftest dataset-scan-charges-detached-vector-views
+  (let [backing (vec (range 1024))
+        dataset (ds/new-dataset [(ds/new-column :id [1 2])
+                                 (ds/new-column :payload (object-array [(subvec backing 0 2)
+                                                                        (subvec backing 2 4)]))])
+        declaration (assoc definition :attributes {:person/payload {:column :payload :type :data}})
+        provider (source dataset declaration)
+        query '{:find [?payload] :in [$s] :where [[$s _ :person/payload ?payload]]
+                :query-source {:limits {:batch-bytes 4096}}}]
+    (is (= #{[[0 1]] [[2 3]]} (d/q query provider)))))
 
 (deftest accepts-dataset-scalars-without-lossy-coercion
   (let [time (Instant/parse "2026-12-08T12:30:00.123Z")
@@ -94,15 +117,18 @@
   (let [declaration (assoc definition :attributes {:person/name {:column :name :type :string}})]
     (doseq [[columns phase] [[{:id [1 1] :name ["A" "B"]} :identity]
                              [{:id [1 nil] :name ["A" "B"]} :identity]
-                             [{:id [1 2]} :acquisition]
-                             [{:id [1 2] :name [10 20]} :values]]]
+                             [{:id [1 2]} :acquisition]]]
       (testing (name phase)
         (is (= [:query-source/invalid phase] (error-kind #(source (ds/->dataset columns) declaration))))))
     (is (= [:query-source/invalid :mapping]
            (error-kind #(tmd/accept-mapping (assoc declaration :key [])))))
-    (is (= [:query-source/invalid :values]
-           (error-kind #(source (ds/->dataset {:id [1] :time [(Instant/parse "2026-12-08T00:00:00.000001Z")]})
-                         (assoc declaration :attributes {:person/time {:column :time :type :instant}})))))))
+    (let [provider (source (ds/->dataset {:id [1 2] :name [10 20]}) declaration)]
+      (is (= [:query-source/invalid :fetch]
+             (error-kind #(d/q '[:find ?name :in $s :where [$s _ :person/name ?name]] provider)))))
+    (let [provider (source (ds/->dataset {:id [1] :time [(Instant/parse "2026-12-08T00:00:00.000001Z")]})
+                           (assoc declaration :attributes {:person/time {:column :time :type :instant}}))]
+      (is (= [:query-source/invalid :fetch]
+             (error-kind #(d/q '[:find ?time :in $s :where [$s _ :person/time ?time]] provider)))))))
 
 (deftest repeated-aliases-share-one-capture
   (let [declaration (assoc definition :attributes {:person/name {:column :name :type :string}})
@@ -121,11 +147,13 @@
     (is (empty? (d/q '[:find ?name :in $s :where [$s _ :person/name ?name]]
                      (source dataset declaration))))))
 
-(deftest scan-budget-covers-mapped-columns-and-batches
+(deftest scan-budget-covers-query-state-and-batches
   (let [n 1200
+        suffix (apply str (repeat 1024 "x"))
         dataset (ds/->dataset {:id (long-array (range n)) :score (double-array (range n))
-                               :unused (repeat n (apply str (repeat 8192 "x")))})
-        provider (source dataset (assoc definition :attributes {:person/score {:column :score :type :double}}))
+                               :note (mapv #(str % suffix) (range n))})
+        provider (source dataset (assoc definition :attributes {:person/score {:column :score :type :double}
+                                                                :person/note {:column :note :type :string}}))
         q '{:find [?e] :in [$s] :where [[$s ?e :person/score 1199.0]]
             :query-source {:limits {:retained-bytes 1048576 :batch-rows 64 :external-requests 0}}}
         explain (d/explain {:run? true} q provider)]

@@ -57,13 +57,16 @@ same key and type. A composite key is returned as a tuple in declaration order.
   `:uuid`, and `:bytes`. Signed fixed-width integers can be used as `:long`.
   For `:instant`, a `java.time.Instant` must have exact millisecond precision.
   Use `:data` for supported structured attribute values.
-- `source` eagerly copies the mapped columns and validates all keys. It needs
-  temporary memory for a key set during capture. Queries use the captured
-  columns directly and charge them against the `:retained-bytes` budget.
+- `source` validates the keys with a temporary set. Cursors read the original
+  dataset columns in batches and check attribute types as they read. Query
+  batches own their values, including copies of mutable values like byte arrays.
+- Keep the dataset's backing data and missing-value masks stable and open while
+  the source is in use. The application owns the dataset storage. Query limits
+  account for adapter state and batches.
 - Create a new source from the same accepted mapping to refresh the dataset.
   Keep the source UUID and key contract stable to preserve entity identity
-  across captures. Use the same source object for aliases of one capture.
-  Give distinct captures different `:compute-context-id` values when querying
+  across refreshes. Use the same source object for aliases of one dataset view.
+  Give distinct views different `:compute-context-id` values when querying
   them together.
 - Saved mapping definitions use provider `:tech.ml.dataset`. Supply the dataset
   at runtime when reopening a mapping. [Persisted definitions](../README.md#persisted-definitions)

@@ -48,13 +48,13 @@
                        (assoc bound x v))))) bindings (map vector terms fact)))
 
 (defn- row-projector [{:keys [readers read-key make-ref]} identity-attribute
-                      {:keys [attribute columns terms bindings]}]
+                      {:keys [attribute columns terms bindings]} check!]
   (let [identity? (= attribute identity-attribute)
         read-value (get readers attribute)
         variables (mapv :variable columns)]
     (fn [row]
       (let [key (when identity? (read-key row))
-            v (if identity? (if (= 1 (count key)) (first key) key) (read-value row))]
+            v (if identity? (if (= 1 (count key)) (first key) key) (read-value row check!))]
         (when (some? v)
           (when-let [matched (match-row bindings terms [(make-ref (or key (read-key row))) attribute v])]
             (mapv matched variables)))))))
@@ -76,31 +76,35 @@
 (def ^:private empty-vector-bytes (value/value-charge []))
 
 (defn- fetch! [{:keys [columns state session-state control metrics n] :as cursor} max-rows max-bytes]
-  (let [first-row (next-row! cursor)
-        first-charge (if first-row (long (spi/batch-charge-bytes columns [first-row])) 0)
-        _ (when (> first-charge (long max-bytes))
+  (let [check! #(active! session-state control)
+        observe! (fn [_] (check!))
+        first-row (next-row! cursor)
+        ;; Charge the detached rows. A borrowed subvector may pin its parent.
+        row-charge #(- (value/copy-charge [%] observe!) empty-vector-bytes)
+        first-charge (if first-row (+' 64 (value/value-charge columns) empty-vector-bytes
+                                       (row-charge first-row)) 0)
+        _ (when (> first-charge max-bytes)
             (throw (ex-info "Dataset batch exceeds its byte budget"
                             {:error :query-source/limit :phase :batch :category :batch-bytes
                              :maximum max-bytes :attempted first-charge})))
-        window (max first-charge (min (long max-bytes) 65536))
-        reservation (when first-row (spi/reserve! control {:retained-bytes window :in-flight-batches 1}))
-        check! #(active! session-state control)]
+        window (max (long first-charge) (min (long max-bytes) 65536))
+        reservation (when first-row (spi/reserve! control {:retained-bytes window :in-flight-batches 1}))]
     (try
-      (let [[rows bytes]
+      (let [rows
             (if first-row
               (loop [rows [] bytes 0]
                 (if (= (count rows) max-rows)
-                  [rows bytes]
+                  rows
                   (if-let [row (next-row! cursor)]
-                    (let [candidate (if (empty? rows) first-charge
-                                        (+ bytes (- (value/value-charge [row]) empty-vector-bytes)))]
+                    (let [candidate (if (empty? rows) first-charge (+' bytes (row-charge row)))]
                       (if (> candidate window)
-                        [rows bytes]
+                        rows
                         (let [owned (value/owned-copy row check!)]
                           (swap! state assoc :pending nil)
                           (recur (conj rows owned) (long candidate)))))
-                    [rows bytes])))
-              [[] 0])
+                    rows)))
+              [])
+            bytes (value/batch-charge-bytes columns rows observe!)
             exhausted? (and (= n (:index @state)) (nil? (:pending @state)))]
         (check!)
         (swap! metrics #(-> % (update :batches inc) (update :rows + (count rows))
@@ -143,7 +147,7 @@
         (let [data @pinned
               token (spi/reserve! control {:retained-bytes (+ 4096 (* 2 (:ref-bytes data)))})]
           (try
-            (let [cursor (->Cursor control (atom (row-projector data identity-attribute plan))
+            (let [cursor (->Cursor control (atom (row-projector data identity-attribute plan #(active! state control)))
                                   (:columns plan) (:rows data) (atom {:index 0}) state
                                   (atom {:batches 0 :rows 0 :charged-bytes 0 :read-rows 0 :read-bytes nil
                                          :external-requests 0 :elapsed-ns 0}) token
@@ -211,8 +215,9 @@
              (filter #(= :pattern (:kind %)) (:clauses request)))})))
 
 (defn source
-  "Capture the mapped columns of a caller-owned :dataset, verify its keys, and
-  create a reusable snapshot. Supply a :compute-context-id in the profile."
+  "Create a reusable source for a caller-owned :dataset and validate its keys.
+  Supply a :compute-context-id in the profile. Keep the dataset backing stable
+  and open while the source is in use."
   [accepted {:keys [dataset compute-context-id] :as profile}]
   (ensure! (and (map? profile) (= #{:dataset :compute-context-id} (set (keys profile)))
                 (some? compute-context-id)) :profile)
