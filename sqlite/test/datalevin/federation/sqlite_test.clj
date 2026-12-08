@@ -1,0 +1,154 @@
+(ns datalevin.federation.sqlite-test
+  (:require [clojure.java.io :as io]
+            [clojure.test :refer [deftest is use-fixtures]]
+            [datalevin.core :as d]
+            [datalevin.federation.entity-ref :as ref]
+            [datalevin.federation.sql.jdbc :as jdbc]
+            [datalevin.federation.sqlite :as sqlite]
+            [datalevin.federation.sqlite.jdbc :as transport]
+            [datalevin.util :as u])
+  (:import [java.sql DriverManager SQLException]))
+
+(def ^:dynamic *profile* nil)
+(def ^:dynamic *source-id* nil)
+
+(defn- sql! [& statements]
+  (with-open [conn (DriverManager/getConnection (str "jdbc:sqlite:" (:path *profile*)))
+              statement (.createStatement conn)]
+    (doseq [sql statements] (.execute statement ^String sql))))
+
+(use-fixtures :each
+  (fn [f]
+    (Class/forName "org.sqlite.JDBC")
+    (let [dir (u/tmp-dir (str "federation-sqlite-" (random-uuid)))]
+      (.mkdirs (io/file dir))
+      (binding [*profile* {:path (str dir "/federation data.sqlite") :compute-context-id :test/sqlite}
+                *source-id* (random-uuid)]
+        (try
+          (sql! "CREATE TABLE orders (id INTEGER PRIMARY KEY, team INT, title TEXT, amount REAL, payload BLOB)"
+                "INSERT INTO orders VALUES (1, 7, 'Ada', 12.5, X'00FF'), (2, 8, 'Grace', 40, NULL), (3, 7, NULL, 6.25, NULL)"
+                "CREATE TABLE teams (id INTEGER PRIMARY KEY, name TEXT)"
+                "INSERT INTO teams VALUES (7, 'Research'), (8, 'Operations')")
+          (f)
+          (finally (u/delete-files dir)))))))
+
+(defn- accept [table name id attributes]
+  (sqlite/accept-mapping (sqlite/discover *profile* ["main" table])
+    {:source-instance-id *source-id* :relation-id name :identity-attribute id :attributes attributes}))
+
+(defn- orders []
+  (accept "orders" :sales/orders :order/id
+          {:order/team "team" :order/title "title" :order/amount "amount" :order/payload "payload"}))
+
+(defn- category [f]
+  (try (f) nil (catch clojure.lang.ExceptionInfo e (:error (ex-data e)))))
+
+(deftest reads-ordinary-tables-and-matches-native-keys
+  (let [source (sqlite/source (orders) *profile*)
+        q '[:find ?title ?amount :in $orders ?id :where
+            [$orders ?e :order/id ?id] [$orders ?e :order/title ?title] [$orders ?e :order/amount ?amount]]
+        conn (d/create-conn nil {:choice/id {:db/valueType :db.type/long}}
+                            {:kv-opts {:inmemory? true}})]
+    (try
+      (is (= #{["Ada" 12.5]} (d/q q source 1)))
+      (is (= #{["Grace" 40.0]} (d/q q source 2)))
+      (is (empty? (d/q q source 3)))
+      (is (= 1 (get-in (d/explain {:run? true} q source 1) [:cursors 0 :metrics :read-rows])))
+      (is (= [0 -1] (vec (d/q '[:find ?value . :in $s :where [$s _ :order/payload ?value]] source))))
+      (d/transact! conn [{:choice/id 1 :choice/label "include"} {:choice/id 8 :choice/label "absent"}])
+      (is (= #{["Ada" "include"]}
+            (d/q '[:find ?title ?label :in $ $orders :where
+                   [?choice :choice/id ?id] [?choice :choice/label ?label]
+                   [$orders ?order :order/id ?id] [$orders ?order :order/title ?title]] @conn source)))
+      (finally (d/close conn)))))
+
+(deftest grouped-tables-and-read-only-connection
+  (let [order-source (sqlite/source (orders) *profile*)
+        team-source (sqlite/source (accept "teams" :sales/teams :team/id {:team/name "name"}) *profile*)]
+    (is (= #{["Ada" "Research"] ["Grace" "Operations"]}
+           (d/q '[:find ?title ?team-name :in $orders $teams :where
+                  [$orders ?order :order/title ?title] [$orders ?order :order/team ?key]
+                  [$teams ?team :team/id ?key] [$teams ?team :team/name ?team-name]]
+                order-source team-source)))
+    (with-open [conn (jdbc/connect! transport/engine (jdbc/profile! transport/engine *profile*))
+                statement (.createStatement conn)]
+      (is (.isReadOnly conn))
+      (is (thrown? SQLException (.execute statement "CREATE TABLE forbidden (id INTEGER)"))))))
+
+(deftest strict-composite-keys-preserve-exact-equality
+  (sql! "CREATE TABLE \"odd\"\"name\" (tenant TEXT COLLATE NOCASE, \"row id\" INTEGER, title TEXT,
+         PRIMARY KEY (tenant, \"row id\")) STRICT"
+        "INSERT INTO \"odd\"\"name\" VALUES ('a', 1, 'first'), ('b', 1, 'second')")
+  (let [source (sqlite/source (accept "odd\"name" :test/odd :odd/key {:odd/title "title"}) *profile*)
+        q '[:find ?e ?title :in $s ?key :where [$s ?e :odd/key ?key] [$s ?e :odd/title ?title]]
+        [e title] (first (d/q q source ["a" 1]))]
+    (is (= ["a" 1] (ref/key-tuple e)))
+    (is (= "first" title))
+    (is (empty? (d/q q source ["A" 1])))
+    (is (= #{["first"]}
+           (d/q '[:find ?title :in $s ?e :where [$s ?e :odd/title ?title]] source e)))))
+
+(deftest sqlite-primary-key-constraints-and-storage-classes
+  (sql! "CREATE TABLE nullable (id TEXT PRIMARY KEY)"
+        "CREATE TABLE descending (id INTEGER PRIMARY KEY DESC)"
+        "CREATE TABLE dyn (id INTEGER NOT NULL, kind TEXT NOT NULL, PRIMARY KEY (id, kind)) WITHOUT ROWID"
+        "INSERT INTO dyn VALUES (1, 'ok')")
+  (is (= :query-source/invalid (category #(accept "nullable" :test/nullable :item/key {}))))
+  (is (= :query-source/invalid (category #(accept "descending" :test/descending :item/key {}))))
+  (let [source (sqlite/source (accept "dyn" :test/dyn :item/key {}) *profile*)
+        q '[:find ?e :in $s ?key :where [$s ?e :item/key ?key]]]
+    (is (= 1 (count (d/q q source [1 "ok"]))))
+    (sql! "INSERT INTO dyn VALUES ('wrong class', 'bad')")
+    (is (= :query-source/invalid (category #(d/q q source [1 "ok"]))))))
+
+(deftest detects-schema-drift-and-bounds-dynamic-values
+  (let [accepted (orders)
+        source (sqlite/source accepted (assoc *profile* :max-row-bytes 8))
+        title-query '[:find ?name :in $s :where [$s _ :order/title ?name]]]
+    (sql! "ALTER TABLE orders ADD COLUMN ignored TEXT")
+    (is (= #{["Ada"] ["Grace"]} (d/q title-query source)))
+    (sql! "UPDATE orders SET title = X'41' WHERE id = 1")
+    (is (= :query-source/invalid (category #(d/q title-query source))))
+    (sql! "UPDATE orders SET title = 'larger than 8 bytes' WHERE id = 1")
+    (is (= :query-source/limit (category #(d/q title-query source))))
+    (sql! "UPDATE orders SET title = 'ok' WHERE id = 1")
+    (is (= #{["ok"] ["Grace"]} (d/q title-query source)))
+    (sql! "ALTER TABLE orders RENAME COLUMN title TO renamed")
+    (is (= :query-source/stale-definition (category #(d/q title-query source))))))
+
+(deftest reads-text-in-the-database-encoding
+  (let [dir (.getParentFile (io/file (:path *profile*)))]
+    (binding [*profile* (assoc *profile* :path (.getPath (io/file dir "utf16.sqlite")))]
+      (sql! "PRAGMA encoding='UTF-16le'"
+            "CREATE TABLE unicode (id TEXT PRIMARY KEY, title TEXT) STRICT"
+            "INSERT INTO unicode VALUES ('猫🙂' || char(0) || 'key', '猫🙂' || char(0) || 'end')")
+      (let [accepted (accept "unicode" :test/unicode :unicode/id {:unicode/title "title"})
+            source (sqlite/source accepted *profile*)]
+        (is (= "UTF-16LE" (get-in accepted [:requirements :encoding])))
+        (is (= #{["猫🙂\u0000end"]}
+               (d/q '[:find ?title :in $s ?key :where
+                      [$s ?e :unicode/id ?key] [$s ?e :unicode/title ?title]] source "猫🙂\u0000key")))))))
+
+(deftest blob-keys-compare-by-content
+  (sql! "CREATE TABLE objects (id BLOB PRIMARY KEY, title TEXT) STRICT"
+        "INSERT INTO objects VALUES (X'FF0001', 'first'), (X'FF0002', 'second')")
+  (let [source (sqlite/source (accept "objects" :test/objects :object/id {:object/title "title"}) *profile*)
+        q '[:find ?title :in $s ?id :where [$s ?e :object/id ?id] [$s ?e :object/title ?title]]]
+    (is (= #{["first"]} (d/q q source (byte-array [-1 0 1]))))
+    (is (empty? (d/q q source (byte-array [-1 0 9]))))))
+
+(deftest read-transaction-pins-a-wal-snapshot
+  (sql! "PRAGMA journal_mode = WAL")
+  (let [query "SELECT title FROM orders WHERE id = 1"
+        title (fn [^java.sql.Statement statement]
+                (with-open [rows (.executeQuery statement query)]
+                  (.next rows)
+                  (.getString rows 1)))]
+    (with-open [conn (jdbc/connect! transport/engine (jdbc/profile! transport/engine *profile*))
+                statement (.createStatement conn)]
+      (is (= "Ada" (title statement)))
+      (sql! "UPDATE orders SET title = 'updated' WHERE id = 1")
+      (is (= "Ada" (title statement))))
+    (is (= #{["updated"] ["Grace"]}
+           (d/q '[:find ?title :in $s :where [$s _ :order/title ?title]]
+                (sqlite/source (orders) *profile*))))))

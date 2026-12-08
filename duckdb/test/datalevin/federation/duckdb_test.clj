@@ -1,0 +1,143 @@
+(ns datalevin.federation.duckdb-test
+  (:require [clojure.java.io :as io]
+            [clojure.test :refer [deftest is use-fixtures]]
+            [datalevin.core :as d]
+            [datalevin.federation.duckdb :as duckdb]
+            [datalevin.federation.entity-ref :as ref]
+            [datalevin.util :as u])
+  (:import [java.sql DriverManager]))
+
+(def ^:dynamic *profile* nil)
+(def ^:dynamic *source-id* nil)
+
+(defn- sql! [& statements]
+  (with-open [conn (DriverManager/getConnection (str "jdbc:duckdb:" (:path *profile*)))
+              statement (.createStatement conn)]
+    (doseq [sql statements] (.execute statement ^String sql))))
+
+(use-fixtures :each
+  (fn [f]
+    (Class/forName "org.duckdb.DuckDBDriver")
+    (let [dir (u/tmp-dir (str "federation-duckdb-" (random-uuid)))]
+      (.mkdirs (io/file dir))
+      (binding [*profile* {:path (str dir "/federation.duckdb") :compute-context-id :test/duckdb}
+                *source-id* (random-uuid)]
+        (try
+          (sql! "CREATE TABLE orders (id BIGINT PRIMARY KEY, team INTEGER NOT NULL, title VARCHAR, amount DECIMAL(10,2))"
+                "INSERT INTO orders VALUES (1, 7, 'Ada', 12.50), (2, 8, 'Grace', 40.00), (3, 7, NULL, 6.25)"
+                "CREATE TABLE teams (id BIGINT PRIMARY KEY, name VARCHAR)"
+                "INSERT INTO teams VALUES (7, 'Research'), (8, 'Operations')")
+          (f)
+          (finally (u/delete-files dir)))))))
+
+(defn- accept [table name id attributes]
+  (duckdb/accept-mapping (duckdb/discover *profile* table)
+    {:source-instance-id *source-id* :relation-id name :identity-attribute id :attributes attributes}))
+
+(defn- orders []
+  (accept ["main" "orders"] :sales/orders :order/id
+          {:order/team "team" :order/title "title" :order/amount "amount"}))
+
+(defn- category [f]
+  (try (f) nil (catch clojure.lang.ExceptionInfo e (:error (ex-data e)))))
+
+(deftest scans-scalars-and-omits-sql-nulls
+  (let [source (duckdb/source (orders) *profile*)
+        q '{:find [?id ?name ?amount] :in [$orders]
+            :where [[$orders ?e :order/id ?id] [$orders ?e :order/title ?name]
+                    [$orders ?e :order/amount ?amount]]
+            :query-source {:limits {:batch-rows 1 :batch-bytes 65536}}}]
+    (is (= #{[1 "Ada" 12.50M] [2 "Grace" 40.00M]} (d/q q source)))
+    (is (= #{[1] [2] [3]}
+           (d/q '[:find ?id :in $orders :where [$orders _ :order/id ?id]] source)))))
+
+(deftest parameterized-lookups-and-native-join
+  (let [source (duckdb/source (orders) *profile*)
+        q '[:find ?title :in $orders ?id :where
+            [$orders ?order :order/id ?id] [$orders ?order :order/title ?title]]
+        conn (d/create-conn nil {:choice/id {:db/valueType :db.type/long}}
+                            {:kv-opts {:inmemory? true}})]
+    (try
+      (is (= #{["Grace"]} (d/q q source 2)))
+      (is (empty? (d/q q source 9)))
+      (is (empty? (d/q q source 3)))
+      (is (= 1 (get-in (d/explain {:run? true} q source 2) [:cursors 0 :metrics :read-rows])))
+      (d/transact! conn [{:choice/id 1 :choice/label "include"}
+                         {:choice/id 2 :choice/label "also include"}
+                         {:choice/id 9 :choice/label "missing"}])
+      (is (= #{["Ada" "include"] ["Grace" "also include"]}
+             (d/q '[:find ?title ?label :in $ $orders :where
+                    [?selection :choice/label ?label] [?selection :choice/id ?id]
+                    [$orders ?order :order/id ?id] [$orders ?order :order/title ?title]]
+                  @conn source)))
+      (finally (d/close conn)))))
+
+(deftest shares-a-snapshot-across-accepted-tables
+  (let [order-source (duckdb/source (orders) *profile*)
+        team-source (duckdb/source (accept ["main" "teams"] :sales/teams :team/id {:team/name "name"}) *profile*)]
+    (is (= #{["Ada" "Research"] ["Grace" "Operations"]}
+           (d/q '[:find ?title ?team-name :in $orders $teams :where
+                  [$orders ?order :order/title ?title] [$orders ?order :order/team ?key]
+                  [$teams ?team :team/id ?key] [$teams ?team :team/name ?team-name]]
+                order-source team-source)))))
+
+(deftest composite-and-quoted-identities
+  (sql! "CREATE TABLE \"odd\"\"name\" (tenant VARCHAR, \"row id\" INTEGER, \"the flag\" BOOLEAN, PRIMARY KEY (tenant, \"row id\"))"
+        "INSERT INTO \"odd\"\"name\" VALUES ('a', 1, true), ('b', 1, false)")
+  (let [source (duckdb/source (accept ["main" "odd\"name"] :test/odd :odd/key {:odd/flag "the flag"}) *profile*)
+        query '[:find ?e ?flag :in $s ?key :where [$s ?e :odd/key ?key] [$s ?e :odd/flag ?flag]]
+        [entity flag] (first (d/q query source ["a" 1]))]
+    (is (= ["a" 1] (ref/key-tuple entity)))
+    (is (true? flag))
+    (is (empty? (d/q query source ["x' OR 1=1 --" 1])))
+    (is (= #{[true]}
+           (d/q '[:find ?flag :in $s ?entity :where [$s ?entity :odd/flag ?flag]] source entity)))))
+
+(deftest uuid-keys-and-provider-column-types
+  (let [id #uuid "5c39a9e6-a6cb-4576-a46b-641152fe1043"]
+    (sql! "CREATE TABLE metrics (id UUID PRIMARY KEY, small UTINYINT, wide UINTEGER, score FLOAT, scale DOUBLE)"
+          (str "INSERT INTO metrics VALUES ('" id "', 255, 4294967295, 1.5, 2.5)"))
+    (let [source (duckdb/source
+                   (accept ["main" "metrics"] :test/metrics :metric/id
+                           {:metric/small "small" :metric/wide "wide" :metric/score "score" :metric/scale "scale"})
+                   *profile*)
+          query '[:find ?small ?wide ?score ?scale :in $s ?id :where
+                  [$s ?e :metric/id ?id] [$s ?e :metric/small ?small] [$s ?e :metric/wide ?wide]
+                  [$s ?e :metric/score ?score] [$s ?e :metric/scale ?scale]]]
+      (is (= #{[255 4294967295 (float 1.5) 2.5]} (d/q query source id)))
+      (is (empty? (d/q query source (random-uuid)))))))
+
+(deftest read-only-and-schema-validation
+  (let [accepted (orders)
+        source (duckdb/source accepted *profile*)
+        query '[:find ?name :in $s :where [$s _ :order/title ?name]]]
+    (sql! "ALTER TABLE orders ADD COLUMN ignored VARCHAR")
+    (is (= #{["Ada"] ["Grace"]} (d/q query source)))
+    (sql! "ALTER TABLE orders ALTER COLUMN title SET DATA TYPE BLOB")
+    (is (= :query-source/stale-definition (category #(d/q query source))))
+    (is (= :query-source/invalid
+           (category #(duckdb/source accepted (update *profile* :path str ";access_mode=READ_WRITE")))))))
+
+(deftest resource-limits-release-file-and-cursors
+  (let [accepted (orders)
+        small (duckdb/source accepted (assoc *profile* :max-row-bytes 8))
+        q '[:find ?name :in $s :where [$s _ :order/title ?name]]]
+    (sql! "UPDATE orders SET title = repeat('x', 10000) WHERE id = 1")
+    (is (= :query-source/limit (category #(d/q q small))))
+    (is (= :query-source/limit
+           (category #(d/q '{:find [?name] :in [$s] :where [[$s _ :order/title ?name]]
+                             :query-source {:limits {:external-requests 1}}} small))))
+    (sql! "UPDATE orders SET title = 'ok' WHERE id = 1")
+    (is (= #{["ok"] ["Grace"]} (d/q q small)))))
+
+(deftest streams-an-attribute-larger-than-the-query-memory-budget
+  (sql! "CREATE TABLE messages (id BIGINT PRIMARY KEY, label VARCHAR)"
+        "INSERT INTO messages SELECT id, CASE WHEN id = 11999 THEN 'selected' ELSE repeat('x', 256) END
+         FROM range(12000) AS generated(id)")
+  (let [accepted (accept ["main" "messages"] :test/messages :message/id {:message/label "label"})
+        source (duckdb/source accepted (assoc *profile* :max-row-bytes 512))
+        query '{:find [?e] :in [$s] :where [[$s ?e :message/label "selected"]]
+                :query-source {:limits {:retained-bytes 1048576 :batch-rows 64}}}
+        explain (d/explain {:run? true} query source)]
+    (is (= 1 (:result-rows explain)))
+    (is (= 12000 (get-in explain [:cursors 0 :metrics :read-rows])))))

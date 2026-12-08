@@ -1,0 +1,90 @@
+# Query SQLite tables
+
+The SQLite adapter reads primary-key tables in a local SQLite database file.
+Datalevin can scan columns, look up keys, and join SQLite facts with native
+data or another source in the same `d/q` call.
+
+## Try it from the checkout
+
+Start a REPL with the optional SQLite JDBC driver.
+[Checkout setup](../README.md#develop-from-a-checkout)
+
+```sh
+clojure -Sdeps '{:aliases {:repl {:main-opts ["-r"]}}}' -M:test:sqlite:repl
+```
+
+Create `sales.sqlite` with this sample table, then close the setup connection.
+
+```sql
+CREATE TABLE orders (id INTEGER PRIMARY KEY, title TEXT, amount_cents INTEGER);
+INSERT INTO orders VALUES (1, 'Starter kit', 1250), (2, NULL, 800);
+```
+
+Discover the table, choose the attributes to expose, and query it by key.
+
+```clojure
+(require '[datalevin.core :as d]
+         '[datalevin.federation.sqlite :as sqlite])
+
+(def profile {:path "sales.sqlite" :compute-context-id :profiles/sales})
+(def accepted
+  (sqlite/accept-mapping (sqlite/discover profile ["main" "orders"])
+    {:source-instance-id #uuid "8617fa5f-6d3a-4eb8-9ea1-1fcd2b8bd1d2"
+     :relation-id :sales/orders
+     :identity-attribute :order/id
+     :attributes {:order/title "title" :order/amount-cents "amount_cents"}}))
+(def orders (sqlite/source accepted profile))
+
+(d/q '[:find ?title ?cents :in $orders ?id :where
+       [$orders ?order :order/id ?id]
+       [$orders ?order :order/title ?title]
+       [$orders ?order :order/amount-cents ?cents]]
+     orders 1)
+;; => #{["Starter kit" 1250]}
+```
+
+Allocate a stable source UUID per database. Tables from the same file can
+share a read-only transaction by using the same source UUID and runtime
+profile. Join with another source by binding a common key of the same type.
+[Mixed-source query syntax](../README.md#how-queries-use-sources)
+
+## Column types and keys
+
+The adapter maps ordinary columns from tables in the `main` schema. It checks
+the mapped columns and primary key again when a query opens the source.
+
+| SQLite column affinity | Datalog value |
+| --- | --- |
+| INTEGER | `:long` |
+| REAL | `:double` |
+| TEXT | `:string` |
+| BLOB | `:bytes` |
+
+- SQL `NULL` in an attribute column yields no fact. A value with an incompatible
+  storage class fails when read. Use integer cents for exact amounts.
+- Keys use INTEGER, TEXT, or BLOB columns and must be non-null by schema.
+  An ordinary `INTEGER PRIMARY KEY` rowid alias qualifies. So do suitable
+  `STRICT` or `WITHOUT ROWID` tables and primary keys with explicit `NOT NULL`.
+  Composite keys are returned as tuples in declaration order. [SQLite primary keys](https://www.sqlite.org/lang_createtable.html#the_primary_key)
+- Ordinary dynamically typed keys require a storage-class check at query start.
+  A `STRICT` table or a rowid alias supplies the needed guarantee in the schema.
+  Parameterized lookups preserve Datalevin equality even for columns with a
+  SQLite collation such as `NOCASE`.
+- Save mappings with the provider keyword `:sqlite`. Runtime profiles supply
+  the path separately. Accept a fresh mapping after changing the mapped
+  columns or primary key. [Persisted definitions](../README.md#persisted-definitions)
+
+## Read limits
+
+The adapter streams results in bounded batches. `:max-row-bytes` defaults to
+16 KiB and bounds each selected TEXT or BLOB value before JDBC transfers it.
+Use `:query-source :limits` for Datalevin's batch, retained-memory, and request
+budgets. The request budget covers opening the connection and issuing SQLite
+statements. A dependent lookup issues one statement per key. Use
+`d/explain` with `{:run? true}` to inspect execution work.
+
+Run the SQLite integration tests against temporary database files.
+
+```sh
+clojure -M:test:sqlite datalevin.federation.sqlite-test
+```
