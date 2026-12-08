@@ -1,20 +1,36 @@
 # datalevin-federation
 
-Data federation allows using Datalevin to query heterogeneous data sources
-without having to copying all data into Datalevin. This repository hosts the
-data source adapters. Each is released as its own clojars artifact.
+Datalevin federation lets one Datalog query join native Datalevin data with
+PostgreSQL, file exports, APIs, or application-owned data. Adapters map
+external records to entities and attributes that `d/q` can read directly.
 
-Currently, we support query PostgreSQL, file exports, GitHub, and native
-Datalevin data together with Datalog. Federation adapters expose external
-records as entities and attributes, so one can join them using `d/q` without
-first importing all the data into Datalevin. Bindings and supported filters
-constrain external reads; `d/explain` shows the selected plan and execution
-metrics.
+The federation modules are available on Clojars at **1.2.11** for embedded JVM
+applications. [Published modules](#modules)
 
-**Release target:** **1.2.11** for embedded JVM applications. Federation modules
-use the same release version as Datalevin. The checkout instructions below use
-the matching Datalevin **1.2.11** build, which includes the query-source
-extensions required by PostgreSQL.
+## Getting started
+
+Use Java 21 or newer and the Clojure CLI. Save this as `deps.edn` in a new
+directory, or add the dependencies and alias to your existing project.
+
+```edn
+{:deps {datalevin/datalevin {:mvn/version "1.2.11"}
+        org.clojars.huahaiy/datalevin-federation-file {:mvn/version "1.2.11"}}
+ :aliases {:datalevin/jvm
+           {:jvm-opts ["--add-opens=java.base/java.nio=ALL-UNNAMED"
+                       "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
+                       "--enable-native-access=ALL-UNNAMED"]}}}
+```
+
+```sh
+clojure -M:datalevin/jvm
+```
+
+In the REPL, run the EDN Lines example to create a small file, query it, and
+join it to native data. [Run your first query](file/README.md#accept-and-query-an-export)
+
+Add the adapter dependencies you need alongside `datalevin/datalevin`. Keep
+Datalevin and the adapters on matching versions. For Leiningen and other JVM
+launchers, use the same JVM flags. [Modules](#modules) · [Datalevin runtime setup](https://datalevin.org/docs/28-installation-runtime)
 
 ## Data sources
 
@@ -22,64 +38,40 @@ extensions required by PostgreSQL.
 | --- | --- |
 | [PostgreSQL](postgres/README.md) | Tables with primary keys, views with declared keys, partitioned tables, and RLS-protected tables; eligible filters, joins, and aggregates execute in SQL. |
 | [EDN Lines files](file/README.md) | Verified snapshots of exports, with scalar, collection, and reference attributes. |
+| [CSV files](file/README.md#query-csv-and-json-lines) | Verified snapshots of headered UTF-8 CSV files, with typed scalar attributes. |
+| [JSON Lines files](file/README.md#query-csv-and-json-lines) | Verified snapshots of UTF-8 JSON object files, with nested paths and collection attributes. |
 | [GitHub](github/README.md) | Live issue and pull-request lookups by entity, repository/issue key, or issue number. |
 | Native Datalevin | Pass databases directly to `d/q`; no adapter is needed. |
-| [Local relations](local/src/datalevin/federation/local.clj) | Application-owned `[entity attribute value]` facts with a declared schema. |
+| [Local relations](local/README.md) | Application-owned `[entity attribute value]` facts with a declared schema. |
 
-GitHub supports keyed lookups, not repository listings or search. Files are
-scanned in full when their snapshots are acquired. See each adapter's guide for
-supported values, configuration, and limits.
+GitHub queries start from supplied issue or pull request keys. File sources
+verify the full export before querying. The adapter guides detail the supported
+values and access paths.
 
-## Getting started
+## How queries use sources
 
-You need the Clojure CLI and a compatible Datalevin checkout at `../datalevin`.
-The root `deps.edn` loads that checkout and all adapter sources. From this
-repository's root, compile Datalevin's Java classes:
+1. **Accept a mapping.** Choose the external fields to expose, their Datalog
+   attribute names and types, and how entity identity works. Missing optional
+   values contribute no facts. A collection mapping can expose multiple values
+   for one attribute.
+2. **Create a source.** Supply the accepted mapping and runtime options such as
+   a file path, JDBC connection settings, or credentials. Save the mapping when
+   you want to reopen it later. [Persisted definitions](#persisted-definitions)
+3. **Pass sources to `d/q` in `:in` order.** Use `$` for the native database and
+   a name such as `$orders` for an external source. An external clause has the
+   form `[$orders ?order :order/id ?id]`. To join sources, bind a shared value
+   such as `?id` on both sides. Use a mapped business key of the same type when
+   sources have separate entity identities. [File-to-Datalevin join](file/README.md#join-an-export-to-native-data)
 
-```sh
-cd ../datalevin
-clojure -T:build compile-java
-cd ../federation
-```
-
-Run the [release-triage example](examples/README.md):
-
-```sh
-clojure -M:workflow-live
-```
-
-This joins priorities stored in Datalevin, release assignments from a temporary
-file export, and live issue titles from the public `octocat/Hello-World`
-repository. It saves and reopens the mappings, prints result rows and query
-diagnostics, and removes its temporary files. `GITHUB_TOKEN` is optional for
-public repositories. For a local fixture check without GitHub requests:
-
-```sh
-clojure -M:test:workflow
-```
-
-To try the examples below, start a REPL with the workspace's sources and JVM
-options:
-
-```sh
-clojure -Sdeps '{:aliases {:repl {:main-opts ["-r"]}}}' -M:test:repl
-```
-
-## Tests
-
-After compiling Datalevin's Java classes, run the default suite against a
-disposable PostgreSQL database. The integration tests create and drop schemas
-and roles, so the test account needs permission to do both.
-
-```sh
-POSTGRES_TEST_URL='jdbc:postgresql://localhost:5432/federation_test?user=postgres' clojure -M:test
-```
+External attributes can participate in joins, aggregates, and supported Datalog
+rules. A bound `not` or `not-join` can check for an absent fact. [Absence examples](postgres/README.md#nulls-and-absence)
 
 ## Join GitHub issues with local priorities
 
-First, declare the repository and fields you want to query, then create a source
-with your runtime credentials. The UUID identifies the GitHub installation;
-allocate and persist your own once when setting up an application.
+Add `org.clojars.huahaiy/datalevin-federation-github` at version `1.2.11` to
+your dependencies. Declare the repository and fields you want to query, then
+create a source with your runtime credentials. The source UUID identifies the
+GitHub installation. Allocate and persist your own UUID for your application.
 
 ```clojure
 (require '[datalevin.core :as d]
@@ -126,21 +118,8 @@ example stores the native database in `triage-db` under your working directory.
       (d/close conn))))
 ```
 
-`$` is the native database; `$github` is the source passed after it in `:in`.
-Each external clause has the form `[$source entity attribute value]`. The
-native records supply issue numbers for GitHub lookups. Results contain the
-issue number, local priority, and current GitHub title.
-
-Mappings define which fields become attributes, their types, and their entity
-identities. Missing optional values contribute no facts. Collection attributes
-such as labels contribute one fact per distinct value. You can use these facts
-in joins, aggregates, and supported Datalog rules. Bound `not` and `not-join`
-fact bodies check attribute absence over external sources; see the
-[absence example](postgres/README.md#nulls-and-absence). Ordinary tuple
-inputs still work through `:in`.
-
-See the [GitHub guide](github/README.md) for all supported attributes and the
-[file guide](file/README.md) for a complete export-mapping example.
+The native records supply issue numbers for GitHub lookups. Results contain
+the issue number, local priority, and current GitHub title. [GitHub attributes and identity](github/README.md#attributes-and-identity)
 
 ## Persisted definitions
 
@@ -208,6 +187,12 @@ uses the saved identities and mappings without discovering a new schema.
   remote execution of live adapters, native images, and language bindings are
   outside the supported scope.
 
+Bind your Datalog query to `query` and pass the same source inputs to
+`(d/explain {} query ...)` to inspect the selected access paths. Use
+`(d/explain {:run? true} query ...)` to see actual execution metrics. Planning
+can still acquire a source, including preparing a file snapshot. When a limit
+error includes `:category`, it identifies which budget the query hit.
+
 <a id="subprojects-and-releases"></a>
 
 ## Modules
@@ -217,24 +202,56 @@ Maven group `org.clojars.huahaiy`:
 
 | Artifact | Purpose |
 | --- | --- |
-| `datalevin-federation-core` | Mappings, entity identities, and saved definitions. |
-| `datalevin-federation-local` | Application-owned fact sources. |
-| `datalevin-federation-github` | GitHub work-item lookups; includes core. |
-| `datalevin-federation-file` | EDN Lines exports; includes core. |
-| `datalevin-federation-postgres` | PostgreSQL access; includes core and the JDBC driver. |
+| [datalevin-federation-core](https://clojars.org/org.clojars.huahaiy/datalevin-federation-core/versions/1.2.11) | Mappings, entity identities, and saved definitions. |
+| [datalevin-federation-local](https://clojars.org/org.clojars.huahaiy/datalevin-federation-local/versions/1.2.11) | Application-owned fact sources. |
+| [datalevin-federation-github](https://clojars.org/org.clojars.huahaiy/datalevin-federation-github/versions/1.2.11) | GitHub work-item lookups, including core. |
+| [datalevin-federation-file](https://clojars.org/org.clojars.huahaiy/datalevin-federation-file/versions/1.2.11) | EDN Lines exports and shared file snapshot runtime, including core. |
+| [datalevin-federation-csv](https://clojars.org/org.clojars.huahaiy/datalevin-federation-csv/versions/1.2.11) | Headered CSV exports with typed columns, including the file module. |
+| [datalevin-federation-jsonl](https://clojars.org/org.clojars.huahaiy/datalevin-federation-jsonl/versions/1.2.11) | JSON Lines exports with nested fields and arrays, including the file module. |
+| [datalevin-federation-postgres](https://clojars.org/org.clojars.huahaiy/datalevin-federation-postgres/versions/1.2.11) | PostgreSQL access, including core and the JDBC driver. |
 
-Use the modules your application needs, with the same version of Datalevin,
-federation core, and each adapter. Datalevin has Maven `provided` scope, so your
-application must supply the runtime explicitly. Version 1.2.11 includes the
-relational query-source support required by PostgreSQL. The checkout setup
-above supplies the runtime for all modules.
+Datalevin has Maven `provided` scope. Your application declares the Datalevin
+runtime explicitly. Version 1.2.11 includes the relational query-source support
+required by PostgreSQL.
 
 ## Guides
 
-- [Release-triage example](examples/README.md): join native data, an export, and GitHub.
-- [PostgreSQL](postgres/README.md): connect, map tables, query, and configure SQL delegation.
-- [GitHub](github/README.md): map work items and configure API lookups.
-- [Files](file/README.md): accept and query EDN Lines exports.
+- Connect, map tables, query, and configure SQL delegation. [PostgreSQL](postgres/README.md)
+- Map issues and pull requests and configure API lookups. [GitHub](github/README.md)
+- Choose how to query file data, map exports, and size snapshot storage. [File queries](file/README.md)
+- Query and refresh application-owned facts. [Local relations](local/README.md)
+- Join native data, an export, and GitHub from a checkout. [Release-triage example](examples/README.md)
+
+## Develop from a checkout
+
+The root `deps.edn` uses a compatible Datalevin checkout at `../datalevin`. From
+the federation checkout, compile Datalevin's Java classes and start a REPL
+with the repository's JVM options.
+
+```sh
+cd ../datalevin
+clojure -T:build compile-java
+cd ../federation
+clojure -Sdeps '{:aliases {:repl {:main-opts ["-r"]}}}' -M:test:repl
+```
+
+### Tests
+
+From the federation checkout, run the database-free file suite or the release
+triage fixture with no GitHub requests.
+
+```sh
+clojure -M:test:file
+clojure -M:test:workflow
+```
+
+The full suite needs a disposable UTF-8 PostgreSQL database. Its integration
+tests create and drop schemas and roles, so the test account needs permission
+to do both.
+
+```sh
+POSTGRES_TEST_URL='jdbc:postgresql://localhost:5432/federation_test?user=postgres' clojure -M:test
+```
 
 ## Benchmarks
 

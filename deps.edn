@@ -1,6 +1,6 @@
 ;; Development workspace only. Subprojects share Datalevin's release version.
 ;; Each subproject's project.clj declares its artifact and dependencies.
-{:paths ["core/src" "local/src" "file/src" "github/src" "postgres/src"]
+{:paths ["core/src" "local/src" "file/src" "csv/src" "jsonl/src" "github/src" "postgres/src"]
  :deps {org.clojure/clojure {:mvn/version "1.12.6"}
         org.postgresql/postgresql {:mvn/version "42.7.13"}
         datalevin/datalevin {:local/root "../datalevin"}}
@@ -92,7 +92,8 @@
                       :main-opts ["-m" "datalevin.federation.test-runner"
                                   "datalevin.federation.postgres-test"
                                   "datalevin.federation.postgres-integration-test"]}
-           :file {:replace-paths ["core/src" "file/src"]
+           :file {:replace-paths ["core/src" "file/src" "csv/src" "jsonl/src"]
                   :extra-paths ["test" "file/test"]
                   :main-opts ["-m" "datalevin.federation.test-runner"
-                              "datalevin.federation.file-test"]}}}
+                              "datalevin.federation.file-test"
+                              "datalevin.federation.file-formats-test"]}}}

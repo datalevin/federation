@@ -1,0 +1,4 @@
+{:lint-as {datalevin.core/with-transaction clojure.core/let}
+ :hooks {:analyze-call
+         {taoensso.nippy/extend-freeze hooks.federation/extend-freeze
+          taoensso.nippy/extend-thaw hooks.federation/extend-thaw}}}

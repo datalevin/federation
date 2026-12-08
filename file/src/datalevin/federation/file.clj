@@ -1,5 +1,6 @@
 (ns datalevin.federation.file
-  "Pinned EDN Lines exports. Files are verified and validated under the query
+  "Pinned EDN Lines exports and the snapshot runtime for other file formats.
+  Files are verified and validated under the query
   quotas before any facts are published; each cursor streams the private copy."
   (:require [clojure.java.io :as io]
             [datalevin.federation.entity-ref :as ref]
@@ -27,29 +28,40 @@
   (Channels/newInputStream
     (FileChannel/open (.toPath (io/file path)) (into-array OpenOption [StandardOpenOption/READ]))))
 
-(defn- manifest! [manifest]
-  (ensure! (and (= #{:format :id :sha256 :bytes :records :max-record-bytes :max-depth}
+(def ^:private edn-lines
+  {:format :edn-lines/v1 :reader format/reader :scan-label "Pinned EDN Lines export scan"})
+
+(defn- manifest! [{:keys [format manifest-fields]} manifest]
+  (ensure! (and (= (into #{:format :id :sha256 :bytes :records :max-record-bytes :max-depth}
+                         (keys manifest-fields))
                    (set (keys manifest)))
-                 (= :edn-lines/v1 (:format manifest)) (uuid? (:id manifest))
+                 (= format (:format manifest)) (uuid? (:id manifest))
                  (string? (:sha256 manifest)) (re-matches #"[0-9a-f]{64}" (:sha256 manifest))
                  (nat-int? (:bytes manifest)) (nat-int? (:records manifest))
-                 (format/valid-limits? manifest)) :descriptor)
+                 (format/valid-limits? manifest)
+                 (every? (fn [[k valid?]] (valid? (get manifest k))) manifest-fields)) :descriptor)
   manifest)
 
+(defn- token-for [manifest]
+  (str (when-not (= :edn-lines/v1 (:format manifest)) (str (:format manifest) ":"))
+       (:id manifest) ":" (:sha256 manifest)))
+
 (defn export-token
-  "Stable key component for this explicit export ID and verified content.
+  "Stable key component for this explicit EDN Lines export ID and content.
   A newly captured export uses a new UUID, including for identical content."
   [manifest]
-  (manifest! manifest)
-  (str (:id manifest) ":" (:sha256 manifest)))
+  (token-for (manifest! edn-lines manifest)))
 
 (defn manifest
   "Explicitly inspect a local EDN Lines file, supplying its export UUID. Reads
   incrementally with bounded records/depth; does not generate identity on reopen.
   Optional :max-bytes caps inspection (default 1 GiB), :check-active! cooperates
-  with the caller's cancellation/deadline; format limits are recorded."
+  with the caller's cancellation/deadline; format limits are recorded.
+  The adapter arity is for separately packaged file formats. Its record reader
+  may return :metadata declared by the adapter's :manifest-fields validators."
   ([path export-id] (manifest path export-id {}))
-  ([path export-id options]
+  ([path export-id options] (manifest path export-id options edn-lines))
+  ([path export-id options adapter]
    (let [limits (merge format/limits (select-keys options (keys format/limits)))
          max-bytes (get options :max-bytes 1073741824)
          check! (get options :check-active! (fn []
@@ -62,13 +74,14 @@
                    (every? #{:max-record-bytes :max-depth :max-bytes :check-active!} (keys options))) :descriptor)
      (check!)
      (with-open [input (DigestInputStream. (path-input path) digest)]
-       (let [reader (format/reader input limits check!
+       (let [reader ((:reader adapter) input limits check!
                      (fn [n]
                        (vreset! bytes (+ (long @bytes) (long n)))
                        (when (> (long @bytes) (long max-bytes)) (format/fail! :query-source/limit :acquisition))))
              records (loop [n 0] (if ((:read! reader)) (recur (inc n)) n))]
-         (manifest! (merge limits {:format :edn-lines/v1 :id export-id :sha256 (hex (.digest digest))
-                                  :bytes @bytes :records records})))))))
+         (manifest! adapter (merge limits (:metadata reader)
+                                    {:format (:format adapter) :id export-id
+                                     :sha256 (hex (.digest digest)) :bytes @bytes :records records})))))))
 
 (defn- expression! [expression]
   (ensure! (and (vector? expression)
@@ -79,45 +92,49 @@
                              (every? #(or (string? %) (keyword? %)) (second expression)))
                   false)) :descriptor))
 
+(defn- attributes! [adapter export attributes]
+  (doseq [attribute (vals attributes)]
+    (expression! (get-in attribute [:extraction :expression]))
+    (if-let [validate! (:validate-attribute! adapter)]
+      (validate! export attribute)
+      (ensure! (= {:version 1} (:conversion attribute)) :descriptor))))
+
 (defn accept-mapping
   "Normalize an explicit export declaration and manifest to accepted v2.
   Required declaration keys: :relation-id, :source-instance-id, :domain,
   :identity-epoch, :identity-attribute, :scope, and F0 :attributes contracts.
   Field/path extraction preserves EDN types; conversion version 1 does no casts.
-  Identity is [export-token, one-based physical record ordinal]."
-  [declaration export]
-  (manifest! export)
-  (let [{:keys [relation-id source-instance-id domain identity-epoch identity-attribute attributes scope]} declaration]
-    (ensure! (and (= #{:relation-id :source-instance-id :domain :identity-epoch :identity-attribute :attributes :scope}
-                     (set (keys declaration)))
+  Identity is [export-token, one-based data-record ordinal]."
+  ([declaration export] (accept-mapping declaration export edn-lines))
+  ([declaration export adapter]
+   (manifest! adapter export)
+   (let [{:keys [relation-id source-instance-id domain identity-epoch identity-attribute attributes scope]} declaration]
+     (ensure! (and (= #{:relation-id :source-instance-id :domain :identity-epoch :identity-attribute :attributes :scope}
+                      (set (keys declaration)))
                    (keyword? domain) (nat-int? identity-epoch)) :descriptor)
-    (let [accepted {:representation-version 2 :relation-id relation-id :source-instance-id source-instance-id
-                    :identity {:type (mapping/entity-type ref/type-contract
-                                       [source-instance-id domain identity-epoch] [:string :long])
-                               :attribute identity-attribute :scope :export
-                               :extraction {:shape :key-tuple :expressions [[:export-token] [:record-ordinal]]}}
-                    :attributes attributes :scope scope :completion {:domain :finite :extent :all-matches}
-                    :requirements (select-keys export [:format :max-record-bytes :max-depth])
-                    :dependencies {:provider {:name :file/export :version 1} :conversion-version 1 :export export}}]
-      (mapping/compile-logical-mapping accepted)
-      (doseq [attribute (vals attributes)]
-        (expression! (get-in attribute [:extraction :expression]))
-        (ensure! (= {:version 1} (:conversion attribute)) :descriptor))
-      accepted)))
+     (let [accepted {:representation-version 2 :relation-id relation-id :source-instance-id source-instance-id
+                     :identity {:type (mapping/entity-type ref/type-contract
+                                        [source-instance-id domain identity-epoch] [:string :long])
+                                :attribute identity-attribute :scope :export
+                                :extraction {:shape :key-tuple :expressions [[:export-token] [:record-ordinal]]}}
+                     :attributes attributes :scope scope :completion {:domain :finite :extent :all-matches}
+                     :requirements (select-keys export [:format :max-record-bytes :max-depth])
+                     :dependencies {:provider {:name :file/export :version 1} :conversion-version 1 :export export}}]
+       (mapping/compile-logical-mapping accepted)
+       (attributes! adapter export attributes)
+       accepted))))
 
-(defn- compiled! [accepted]
+(defn- compiled! [adapter accepted]
   (let [compiled (mapping/compile-logical-mapping accepted)
         export (get-in accepted [:dependencies :export])]
-    (manifest! export)
+    (manifest! adapter export)
     (ensure! (and (= {:name :file/export :version 1} (get-in accepted [:dependencies :provider]))
                   (= 1 (get-in accepted [:dependencies :conversion-version]))
                   (= :export (get-in accepted [:identity :scope]))
                   (= [:string :long] (get-in accepted [:identity :type :parameters :key-types]))
                   (= [[:export-token] [:record-ordinal]] (get-in accepted [:identity :extraction :expressions]))
                   (= (:requirements accepted) (select-keys export [:format :max-record-bytes :max-depth]))) :descriptor)
-    (doseq [attribute (vals (:attributes accepted))]
-      (expression! (get-in attribute [:extraction :expression]))
-      (ensure! (= {:version 1} (:conversion attribute)) :descriptor))
+    (attributes! adapter export (:attributes accepted))
     compiled))
 
 (defn- extract [row expression]
@@ -128,14 +145,19 @@
                           (map? current) (get current key)
                           :else (format/fail! :query-source/invalid :values))) row (second expression))))
 
-(defn- facts [compiled projector token ordinal row attribute]
-  (try
-    (if-let [contract (get-in compiled [:accepted :attributes attribute])]
-      (projector [token ordinal] {attribute (extract row (get-in contract [:extraction :expression]))} #{attribute})
-      (projector [token ordinal] {} #{}))
-    (catch clojure.lang.ExceptionInfo e
-      (if (#{:federation/mapping :federation/entity-ref} (:error (ex-data e)))
-        (format/fail! :query-source/invalid :values) (throw e)))))
+(defn- record-projector [compiled convert]
+  (let [projector (mapping/fact-projector compiled)
+        attributes (get-in compiled [:accepted :attributes])]
+    (fn [token ordinal row attribute]
+      (try
+        (if-let [contract (get attributes attribute)]
+          (let [raw (extract row (get-in contract [:extraction :expression]))
+                v (if convert (convert contract raw) raw)]
+            (projector [token ordinal] {attribute v} #{attribute}))
+          (projector [token ordinal] {} #{}))
+        (catch clojure.lang.ExceptionInfo e
+          (if (#{:federation/mapping :federation/entity-ref} (:error (ex-data e)))
+            (format/fail! :query-source/invalid :values) (throw e)))))))
 
 (defn- active! [state control]
   (spi/check-active! control)
@@ -157,18 +179,18 @@
 (defn- scratch-bytes ^long [export]
   (+ 32768 (* 128 (long (:max-record-bytes export)))))
 
-(defn- pin! [compiled projector profile request stats]
+(defn- pin! [adapter compiled project profile request stats]
   (let [control (:control request)
         export (get-in compiled [:accepted :dependencies :export])
-        token (export-token export)
+        token (token-for export)
         reservation (spi/reserve! control {:spill-bytes (:bytes export)
                                            :retained-bytes (scratch-bytes export)})
         path (volatile! nil)
         started (System/nanoTime)]
     (try
       (vreset! path (if-let [directory (:spool-directory profile)]
-                     (Files/createTempFile (.toPath (io/file directory)) "dtlv-export-" ".ednl" (make-array FileAttribute 0))
-                     (Files/createTempFile "dtlv-export-" ".ednl" (make-array FileAttribute 0))))
+                     (Files/createTempFile (.toPath (io/file directory)) "dtlv-export-" ".tmp" (make-array FileAttribute 0))
+                     (Files/createTempFile "dtlv-export-" ".tmp" (make-array FileAttribute 0))))
       (with-open [^Closeable limiter (spi/request-limiter control {:max-concurrent-requests 1 :rate-limit nil})
                   ^Closeable _ (spi/acquire-request! limiter)]
         (swap! stats update :acquisitions inc)
@@ -207,13 +229,15 @@
         (let [close-input! (close-once input)
               registration (spi/register-cancel! control (fn [_] (close-input!)))]
           (try
-            (let [reader (format/reader input export #(spi/check-active! control) (fn [_]))
+            (let [reader ((:reader adapter) input export #(spi/check-active! control) (fn [_]))
+                  _ (ensure! (= (or (:metadata reader) {}) (select-keys export (keys (:manifest-fields adapter))))
+                             :acquisition)
                   records (loop [ordinal 1]
                             (spi/check-active! control)
                             (if-let [row ((:read! reader))]
                               (do (doseq [attribute (keys (get-in compiled [:accepted :attributes]))]
                                     (spi/check-active! control)
-                                    (facts compiled projector token ordinal row attribute))
+                                    (project token ordinal row attribute))
                                   (recur (inc ordinal))) (dec ordinal)))]
               (when-not (= records (:records export)) (format/fail! :query-source/incomplete :acquisition))
               (swap! stats update :validated-records + records))
@@ -254,7 +278,7 @@
     (when match (mapv match (map :variable (:columns plan))))))
 
 (defn- next-row! [cursor check!]
-  (let [{:keys [state metrics plan reader compiled projector token]} cursor]
+  (let [{:keys [state metrics plan reader project token]} cursor]
     (loop []
       (check!)
       (let [{:keys [pending remaining eof? ordinal]} @state]
@@ -269,7 +293,7 @@
           :else
           (if-let [row ((:read! @reader))]
             (do (swap! metrics update :read-rows inc)
-                (swap! state assoc :remaining (facts compiled projector token ordinal row
+                (swap! state assoc :remaining (project token ordinal row
                                                     (second (second (get-in plan [:clause :terms]))))
                        :ordinal (inc (long ordinal)))
                 (recur))
@@ -277,7 +301,7 @@
 
 (def ^:private empty-vector-charge (long (value/value-charge [])))
 
-(defrecord Cursor [compiled projector token plan request reader close-input! state session-state metrics reservation deregister!]
+(defrecord Cursor [project token plan request reader close-input! state session-state metrics reservation deregister!]
   spi/IQuerySourceCursor
   (-next-batch! [this {:keys [control max-rows max-bytes]}]
     (ensure! (and (identical? control (:control request))
@@ -325,7 +349,7 @@
         (cleanup! [close-input! #(reset! reader nil) #(spi/release! reservation) #(deregister! this)])))
     nil))
 
-(defrecord Session [owner descriptor compiled projector request info state reservations path registration stats]
+(defrecord Session [owner descriptor adapter compiled project request info state reservations path registration stats]
   spi/IQuerySourceSession
   (-session-info [_] info)
   (-open-cursor [_ open]
@@ -351,9 +375,9 @@
                                        :external-requests 0 :elapsed-ns 0})
                         cursor-state (atom {:remaining [] :ordinal 1})
                         check! #(do (active! state control) (active! cursor-state control))
-                        reader (format/reader input export check!
+                        reader ((:reader adapter) input export check!
                                  #(swap! metrics update :read-bytes + (long %)))
-                        cursor (->Cursor compiled projector (export-token export) plan request (atom reader) close-input!
+                        cursor (->Cursor project (:data-version info) plan request (atom reader) close-input!
                                          cursor-state state metrics reservation
                                          #(swap! state update :cursors disj %))]
                     (swap! state update :cursors conj cursor)
@@ -380,7 +404,7 @@
                 (repeat nil))
          {:confidence :unknown :provenance {:kind :unknown :id nil :observed-at-ms nil :valid-for-ms nil}}))
 
-(defrecord ExportSource [descriptor compiled projector profile claimed stats]
+(defrecord ExportSource [descriptor adapter compiled project profile claimed stats]
   spi/IQuerySource
   (-source-info [_] descriptor)
   (-open-session [this request]
@@ -397,15 +421,15 @@
             pinned (volatile! nil)
             session (volatile! nil)]
         (try
-          (vreset! pinned (pin! compiled projector profile request stats))
+          (vreset! pinned (pin! adapter compiled project profile request stats))
           (swap! stats update :live-spools inc)
           (let [export (get-in compiled [:accepted :dependencies :export])
                 info (merge (select-keys descriptor [:source-instance-id :compute-context-id])
                             {:spi-version 2 :features #{} :consistency :snapshot :session-id (UUID/randomUUID)
                              :authorization-token :caller-export-profile :acquired-at-ms (System/currentTimeMillis)
-                             :data-version (export-token export) :consumption {:opens :many :max-open-cursors 1}
+                             :data-version (token-for export) :consumption {:opens :many :max-open-cursors 1}
                              :request-constraints {:max-concurrent-requests 1 :rate-limit nil}})
-                acquired (->Session this descriptor compiled projector request info (atom {:plans {} :cursors #{}})
+                acquired (->Session this descriptor adapter compiled project request info (atom {:plans {} :cursors #{}})
                                     (atom [metadata (:reservation @pinned)]) (:path @pinned) (atom nil) stats)]
             (vreset! session acquired)
             (reset! (:registration acquired)
@@ -447,7 +471,7 @@
                     :access {:kind :attribute-enumeration :anchor-clause (:id clause)}
                     :properties {:replay :identical :ordering [] :blocking-state :none}
                     :constraints {:max-binding-rows 256 :max-binding-bytes 262144 :max-request-binding-rows 256}
-                    :estimate (unknown-estimate) :explain {:label "Pinned EDN Lines export scan"}})
+                    :estimate (unknown-estimate) :explain {:label (:scan-label adapter)}})
                  (catch Throwable e (spi/release! reservation) (throw e)))))
            (filter #(= :pattern (:kind %)) (:clauses request)))}))))
 
@@ -459,18 +483,19 @@
   stream. :reopen :once consumes one acquisition attempt; :many is the default.
   :spool-directory optionally selects a private local scratch directory.
   Offers scan accesses only, exact snapshot replay, and no provider fusion."
-  [accepted profile]
-  (let [compiled (compiled! accepted)
-        descriptor (mapping/source-info accepted (:compute-context-id profile))]
-    (ensure! (and (map? profile)
-                  (not= (contains? profile :path) (contains? profile :open-input))
-                  (or (string? (:path profile)) (fn? (:open-input profile)))
-                  (some? (:compute-context-id profile))
-                  (#{:once :many} (get profile :reopen :many))
-                  (or (not (contains? profile :spool-directory)) (string? (:spool-directory profile)))
-                  (every? #{:path :open-input :compute-context-id :reopen :spool-directory} (keys profile))) :descriptor)
-    (->ExportSource descriptor compiled (mapping/fact-projector compiled) profile (atom false)
-                    (atom {:acquisitions 0 :read-bytes 0 :validated-records 0 :elapsed-ns 0 :failures 0 :live-spools 0}))))
+  ([accepted profile] (source accepted profile edn-lines))
+  ([accepted profile adapter]
+   (let [compiled (compiled! adapter accepted)
+         descriptor (mapping/source-info accepted (:compute-context-id profile))]
+     (ensure! (and (map? profile)
+                   (not= (contains? profile :path) (contains? profile :open-input))
+                   (or (string? (:path profile)) (fn? (:open-input profile)))
+                   (some? (:compute-context-id profile))
+                   (#{:once :many} (get profile :reopen :many))
+                   (or (not (contains? profile :spool-directory)) (string? (:spool-directory profile)))
+                   (every? #{:path :open-input :compute-context-id :reopen :spool-directory} (keys profile))) :descriptor)
+     (->ExportSource descriptor adapter compiled (record-projector compiled (:convert adapter)) profile (atom false)
+                     (atom {:acquisitions 0 :read-bytes 0 :validated-records 0 :elapsed-ns 0 :failures 0 :live-spools 0})))))
 
 (defn statistics
   "Cumulative acquisition work, separately from SPI cursor metrics. Contains

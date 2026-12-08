@@ -6,8 +6,8 @@ and query all three sources with ordinary `d/q`.
 
 ## Run it
 
-Follow the repository's [setup instructions](../README.md#getting-started), then
-run from the repository root:
+Set up the development checkout, then run from its root.
+[Checkout setup](../README.md#develop-from-a-checkout)
 
 ```sh
 clojure -M:workflow-live

@@ -11,6 +11,7 @@
                        datalevin.federation.install-test
                        datalevin.federation.persistence-integration-test
                        datalevin.federation.file-test
+                       datalevin.federation.file-formats-test
                        datalevin.federation.github-test
                        datalevin.federation.postgres-test
                        datalevin.federation.postgres-integration-test

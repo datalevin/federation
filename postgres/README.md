@@ -5,14 +5,13 @@ views with `d/q` and joins them with native Datalevin data or other sources.
 It supports scans, key and value lookups, and SQL delegation for eligible
 filters, joins, and aggregates.
 
-Adapter version **1.2.11** requires the matching **Datalevin 1.2.11** runtime
-with relational query-source support. Follow the repository's
-[setup instructions](../README.md#getting-started) to run these examples. The
-module includes the PostgreSQL JDBC driver; your application supplies Datalevin.
+Add `org.clojars.huahaiy/datalevin-federation-postgres` and `datalevin/datalevin`
+at version `1.2.11`. The adapter includes the PostgreSQL JDBC driver.
+[Dependency and JVM setup](../README.md#getting-started)
 
 ## Discover, accept, and query
 
-For a table such as:
+To try the example, create and populate this table in a test database.
 
 ```sql
 CREATE TABLE public.orders (
@@ -22,6 +21,9 @@ CREATE TABLE public.orders (
   amount numeric(18, 4),
   note text
 );
+
+INSERT INTO public.orders (id, customer_id, status, amount)
+VALUES (1, 42, 'paid', 12.50), (2, 42, 'pending', 20.00);
 ```
 
 Set `SALES_JDBC_URL` to a JDBC URL such as
@@ -62,6 +64,7 @@ UUID for this database, then choose the attributes to expose:
               [$orders ?order :order/status "paid"]
               [$orders ?order :order/amount ?amount]]
      orders)
+;; => #{[1 12.5000M]}
 ```
 
 The query returns IDs and amounts for paid orders with a non-null amount. The

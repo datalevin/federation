@@ -5,9 +5,10 @@ pull requests with native Datalevin data and other sources. It reads titles,
 labels, assignees, and other fields through keyed lookups. Repository listings,
 search, and pagination are not supported.
 
-Use the repository's [setup instructions](../README.md#getting-started) to run
-the examples. The adapter uses the issues endpoint, which includes both issues
-and pull requests, and sends REST API version `2026-03-10`.
+Add `org.clojars.huahaiy/datalevin-federation-github` and `datalevin/datalevin`
+at version `1.2.11`. The adapter uses the issues endpoint for both issues and
+pull requests and sends REST API version `2026-03-10`.
+[Dependency and JVM setup](../README.md#getting-started)
 
 ## Map a repository and query
 
@@ -134,7 +135,7 @@ definitions.
 
 ## Try the live example
 
-From the repository root:
+Run this from a federation development checkout. [Checkout setup](../README.md#develop-from-a-checkout)
 
 ```sh
 clojure -M:github-live

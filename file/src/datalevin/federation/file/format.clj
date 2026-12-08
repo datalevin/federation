@@ -34,12 +34,17 @@
           (#{\} \] \)} ch) (recur (inc i) (dec depth) false false)
           :else (recur (inc i) depth false false))))))
 
-(defn- parse-line [^bytes bytes n maximum check!]
+(defn decode-utf8 [^bytes bytes n]
   (try
     (let [decoder (doto (.newDecoder StandardCharsets/UTF_8)
-                  (.onMalformedInput CodingErrorAction/REPORT)
-                  (.onUnmappableCharacter CodingErrorAction/REPORT))
-        text (str (.decode decoder (ByteBuffer/wrap bytes 0 (int n))))]
+                    (.onMalformedInput CodingErrorAction/REPORT)
+                    (.onUnmappableCharacter CodingErrorAction/REPORT))]
+      (str (.decode decoder (ByteBuffer/wrap bytes 0 (int n)))))
+    (catch CharacterCodingException _ (fail! :query-source/invalid :values))))
+
+(defn- parse-line [bytes n maximum check!]
+  (try
+    (let [text (decode-utf8 bytes n)]
     (depth! text maximum check!)
     (with-open [reader (PushbackReader. (StringReader. text))]
       (let [options {:eof ::eof :readers {}
@@ -49,29 +54,34 @@
           (fail! :query-source/invalid :values))
         row)))
     (catch clojure.lang.ExceptionInfo e (throw e))
-    (catch CharacterCodingException _ (fail! :query-source/invalid :values))
     (catch RuntimeException _ (fail! :query-source/invalid :values))))
 
-(defn reader
-  "Create a charged-by-caller record reader. on-read observes actual bytes read
-  from input, including buffering; read! returns nil only at physical EOF."
-  [^InputStream input {:keys [max-record-bytes max-depth]} check! on-read]
+(defn buffered-input ^BufferedInputStream [^InputStream input on-read]
   (let [observed (proxy [InputStream] []
                    (read
                      ([] (let [n (.read input)] (when-not (neg? n) (on-read 1)) n))
                      ([bytes offset length]
                       (let [n (.read input ^bytes bytes (int offset) (int length))]
                         (when (pos? n) (on-read n)) n)))
-                   (close [] (.close input)))
-        buffered (BufferedInputStream. observed 8192)
-        bytes (byte-array (int max-record-bytes))
+                   (close [] (.close input)))]
+    (BufferedInputStream. observed 8192)))
+
+(defn line-reader
+  "Read bounded physical lines. on-read counts bytes, including buffering."
+  [input {:keys [max-record-bytes]} check! on-read parse!]
+  (let [buffered (buffered-input input on-read)
+        maximum (long max-record-bytes)
+        bytes (byte-array (int maximum))
         read! (fn []
                 (loop [n 0]
                   (when (zero? (bit-and n 255)) (check!))
                   (let [b (.read buffered)]
                     (cond
-                      (= b -1) (when (pos? n) (parse-line bytes n max-depth check!))
-                      (= b 10) (parse-line bytes n max-depth check!)
-                      (= n (long max-record-bytes)) (fail! :query-source/limit :values)
+                      (= b -1) (when (pos? n) (parse! bytes n))
+                      (= b 10) (parse! bytes n)
+                      (= n maximum) (fail! :query-source/limit :values)
                       :else (do (aset-byte bytes n (unchecked-byte b)) (recur (inc n)))))))]
     {:input buffered :read! read!}))
+
+(defn reader [input {:keys [max-depth] :as limits} check! on-read]
+  (line-reader input limits check! on-read #(parse-line %1 %2 max-depth check!)))

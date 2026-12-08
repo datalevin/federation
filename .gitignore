@@ -13,5 +13,9 @@ checkouts/
 .lein-failures
 .nrepl-port
 .cpcache/
+/.clj-kondo/.cache/
 /benchmarks/job/.work/
+/doc/measurements/
+/doc/experiments/
+/doc/baselines/
 __pycache__/

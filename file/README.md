@@ -1,40 +1,50 @@
-# EDN Lines file exports
+# Query file data with Datalevin
 
-`org.clojars.huahaiy/datalevin-federation-file` exposes an EDN Lines export as a
-snapshot you can query and join with native Datalevin data or other sources.
-It supports scalar, collection, and reference attributes. Access uses file
-scans; each query copies and validates the entire export before reading facts.
+File adapters let `d/q` read a verified export and join it to native Datalevin
+data or another source. They use temporary disk snapshots and scan records in
+bounded batches.
 
-Follow the repository's [setup instructions](../README.md#getting-started) to
-try the example.
+| What you have | How to query it |
+| --- | --- |
+| A small CSV that fits in memory | Parse it once with `d/read-csv` and pass typed rows to `d/q`. [CSV relation input](#query-a-small-csv-as-rows) |
+| An EDN Lines export | Use the published `datalevin-federation-file` adapter. [EDN Lines example](#accept-and-query-an-export) |
+| A CSV or JSON Lines export you want to read from disk | Use the published CSV or JSON Lines adapter. [CSV and JSON Lines examples](#query-csv-and-json-lines) |
+| Application-owned `[entity attribute value]` facts | Use a Local source when you want to publish a reusable in-memory snapshot. [Local relations](../local/README.md) |
 
 ## Accept and query an export
 
-Create a file, inspect its contents with `manifest`, then explicitly map its
-fields to attributes. Keep the source UUID stable for your application; use a
-new export UUID for each capture.
+Use the published `org.clojars.huahaiy/datalevin-federation-file` dependency from
+the setup guide. You can paste the example into that REPL. Keep the source UUID
+stable for your application and use a new export UUID for each capture. [Install and start a REPL](../README.md#getting-started)
 
 ```clojure
 (require '[datalevin.core :as d]
          '[datalevin.federation.file :as export])
 
-;; Create the example export.
-(spit "/tmp/people.ednl"
-      (str (pr-str {:name "Ada" :tags ["red" "red" nil "blue"]}) "\n"
-           (pr-str {:name "Grace" :tags ["red"]}) "\n"))
+(def people-path
+  (.getPath (doto (java.io.File/createTempFile "people-" ".ednl")
+              (.deleteOnExit))))
+
+(spit people-path
+      (str (pr-str {:id 7 :name "Ada" :tags ["red" "red" nil "blue"]}) "\n"
+           (pr-str {:id 8 :name "Grace" :tags ["red"]}) "\n")
+      :encoding "UTF-8")
 
 ;; Allocate this UUID once for the external identity domain and persist it.
 (def source-id #uuid "12345678-1111-4111-8111-123456789abc")
 
 ;; Explicit acceptance, including a new UUID for this captured export.
-(def manifest (export/manifest "/tmp/people.ednl" (random-uuid)))
+(def manifest (export/manifest people-path (random-uuid)))
 (def accepted
   (export/accept-mapping
     {:relation-id :exports/people :source-instance-id source-id
      :domain :person :identity-epoch 0 :identity-attribute :export/row
      :scope {:id "people:all" :kind :full :parameters {}}
      :attributes
-     {:person/name {:extraction {:shape :value :expression [:field :name]}
+     {:person/id {:extraction {:shape :value :expression [:field :id]}
+                  :type :long :cardinality :one :null :absent
+                  :conversion {:version 1}}
+      :person/name {:extraction {:shape :value :expression [:field :name]}
                     :type :string :cardinality :one :null :absent
                     :conversion {:version 1}}
       :person/tag {:extraction {:shape :elements :expression [:field :tags]}
@@ -44,7 +54,7 @@ new export UUID for each capture.
 
 (def people
   (export/source accepted
-    {:path "/tmp/people.ednl" :compute-context-id :my-app/people-export}))
+    {:path people-path :compute-context-id :my-app/people-export}))
 
 (d/q '[:find ?name ?tag :in $people :where
        [$people ?e :person/name ?name]
@@ -56,6 +66,28 @@ new export UUID for each capture.
 `manifest` computes a digest, counts records and bytes, and validates the file
 format. Creating a source from an accepted mapping performs no I/O. The profile
 supplies the file's location when a query runs.
+
+## Join an export to native data
+
+Join on the exported business ID `?id`. The native database is the first
+argument to `d/q` and the file source is the second, matching `:in $ $people`.
+
+```clojure
+(let [conn (d/create-conn nil {:staff/person-id {:db/valueType :db.type/long}}
+                          {:kv-opts {:inmemory? true}})]
+  (try
+    (d/transact! conn [{:staff/person-id 7 :staff/team "Research"}])
+    (d/q '[:find ?name ?team
+           :in $ $people
+           :where [?staff :staff/person-id ?id]
+                  [?staff :staff/team ?team]
+                  [$people ?person :person/id ?id]
+                  [$people ?person :person/name ?name]]
+         @conn people)
+    (finally
+      (d/close conn))))
+;; => #{["Ada" "Research"]}
+```
 
 ## File format and mappings
 
@@ -128,12 +160,126 @@ result limit would have skipped it. Later changes to the original file do not
 affect the active snapshot; a subsequent query rejects changed contents until
 you accept a new manifest. Aliases of the same source share one capture.
 
-The full temporary copy counts against `:query-source :limits :spill-bytes`.
-Parser workspace, metadata, and output batches count against `:retained-bytes`.
-Selective filters and small result limits do not reduce acquisition work.
-Timeouts, cancellation, and query completion close streams and remove private
-copies.
+An export can be larger than the JVM heap. Allow disk space for a full temporary
+copy per active query and source. Set `:spool-directory` in the source profile
+to use an existing scratch directory. A selective filter or `:limit` still
+requires the full copy and validation. Timeouts, cancellation, and query
+completion remove private copies.
+
+For a file over **1 GiB**, raise both limits to at least the file size. They
+each default to 1 GiB and apply at different steps.
+
+| Step | Limit | Example for a file up to 2 GiB |
+| --- | --- | --- |
+| Inspect the file | `:max-bytes` in the third argument to `manifest` | `{:max-bytes 2147483648}` |
+| Run the query | `:spill-bytes` under `:query-source :limits` | Add `{:query-source {:limits {:spill-bytes 2147483648}}}` to the query map. |
+
+Parser workspace, metadata, batches, and query intermediates use the separate
+`:retained-bytes` budget. `d/q` materializes the final result, so use selective
+queries and size the heap for the joins and results you expect.
 
 `d/explain` reports scan work. `export/statistics` separately reports cumulative
 acquisition attempts, bytes read, validated records, failures, and live copies,
 without exposing paths or row values.
+
+## Query CSV and JSON Lines
+
+Add the entries for the formats you use under `:deps` alongside
+`datalevin/datalevin` at `1.2.11`. The example below uses both adapters. Each
+includes the shared file module as a dependency. [Dependency and JVM setup](../README.md#getting-started)
+
+```edn
+org.clojars.huahaiy/datalevin-federation-csv {:mvn/version "1.2.11"}
+org.clojars.huahaiy/datalevin-federation-jsonl {:mvn/version "1.2.11"}
+```
+
+Start the REPL with `clojure -M:datalevin/jvm`. Both adapters use the same
+`manifest`, `accept-mapping`, and `source` workflow as EDN Lines.
+
+```clojure
+(require '[datalevin.core :as d]
+         '[datalevin.federation.csv :as csv]
+         '[datalevin.federation.jsonl :as jsonl])
+
+(defn example-file [suffix contents]
+  (let [file (doto (java.io.File/createTempFile "people-" suffix)
+               (.deleteOnExit))]
+    (spit file contents :encoding "UTF-8")
+    (.getPath file)))
+
+(def csv-path (example-file ".csv" "name,age\nAda,37\n"))
+(def jsonl-path (example-file ".jsonl" "{\"name\":\"Ada\",\"age\":37}\n"))
+
+(defn field [name type]
+  {:extraction {:shape :value :expression [:field name]}
+   :type type :cardinality :one :null :absent :conversion {:version 1}})
+
+(defn declaration [source-id]
+  {:relation-id :exports/people :source-instance-id source-id
+   :domain :person :identity-epoch 0 :identity-attribute :export/row
+   :scope {:id "people:all" :kind :full :parameters {}}
+   :attributes {:person/name (field "name" :string)
+                :person/age (field "age" :long)}})
+
+(def csv-people
+  (csv/source
+    (csv/accept-mapping (declaration (random-uuid))
+                        (csv/manifest csv-path (random-uuid)))
+    {:path csv-path :compute-context-id :app/people-csv}))
+
+(def jsonl-people
+  (jsonl/source
+    (jsonl/accept-mapping (declaration (random-uuid))
+                          (jsonl/manifest jsonl-path (random-uuid)))
+    {:path jsonl-path :compute-context-id :app/people-jsonl}))
+
+(def query '[:find ?name ?age :in $people :where
+             [$people ?e :person/name ?name]
+             [$people ?e :person/age ?age]])
+
+(d/q query csv-people)   ;; => #{["Ada" 37]}
+(d/q query jsonl-people) ;; => #{["Ada" 37]}
+```
+
+- **CSV** accepts an optional UTF-8 BOM, LF or CRLF, quoted commas and line
+  breaks, and doubled quotes. Headers must be unique and nonblank. Every data
+  record must have the same number of cells as the header. CSV maps scalar
+  fields as `:string`, `:long`, `:bigint`, `:bigdec`, `:double`, `:float`,
+  `:boolean`, `:uuid`, or `:instant`. Booleans use `true` or `false` and
+  instants use ISO-8601. Empty cells yield absent facts by default. To keep
+  empty strings for a `:string` field, use `:conversion {:version 1 :empty :keep}`.
+- **JSON Lines** accepts one UTF-8 JSON object per line. Use string keys in
+  `[:field "key"]` and `[:path ["parent" "child"]]`. Missing and null values
+  produce absent facts. Use `:shape :elements` and `:cardinality :many` to map
+  an array. Integers decode as longs or big integers and fractional or
+  exponent-form numbers decode as big decimals. Mapped values must match
+  their declared types. The reader rejects duplicate object keys and blank
+  lines.
+
+Both formats validate a disk-backed copy at query start and scan it in bounded
+batches. Row identity is scoped to the accepted export. The first data record
+has ordinal 1 in both formats. Persist a UUID per source and use a new export
+UUID for each capture. Saved mappings use provider `:file/export`. See
+[snapshot and resource limits](#snapshots-and-resource-limits).
+
+## Query a small CSV as rows
+
+Use this workflow for a small file you want to parse once and reuse across
+queries, such as a dashboard input. It uses Datalevin core. For a `people.csv`
+with header `name,age`, read the rows and convert `age` while the reader is open.
+
+```clojure
+(require '[clojure.java.io :as io]
+         '[datalevin.core :as d])
+
+(def rows
+  (with-open [reader (io/reader "people.csv" :encoding "UTF-8")]
+    (mapv (fn [[name age]] [name (Long/parseLong age)])
+          (rest (d/read-csv reader)))))
+
+(d/q '[:find ?name
+       :in [[?name ?age]]
+       :where [(>= ?age 18)]]
+     rows)
+;; => #{["Ada"]} if people.csv contains the row Ada,37
+```
