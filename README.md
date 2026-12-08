@@ -39,6 +39,7 @@ launchers, use the same JVM flags. [Modules](#modules) · [Datalevin runtime set
 | [PostgreSQL](postgres/README.md) | Tables with primary keys, views with declared keys, partitioned tables, and RLS-protected tables; eligible filters, joins, and aggregates execute in SQL. |
 | [DuckDB](duckdb/README.md) | Read-only local tables with primary keys, streaming attribute scans, and key lookups. Available from the checkout. |
 | [SQLite](sqlite/README.md) | Read-only local tables with primary keys, streaming attribute scans, and key lookups. Available from the checkout. |
+| [`tech.ml.dataset`](tmd/README.md) | Typed columns from an in-memory dataset with caller-declared row keys. Available from the checkout. |
 | [EDN Lines files](file/README.md) | Verified snapshots of exports, with scalar, collection, and reference attributes. |
 | [CSV files](file/README.md#query-csv-and-json-lines) | Verified snapshots of headered UTF-8 CSV files, with typed scalar attributes. |
 | [JSON Lines files](file/README.md#query-csv-and-json-lines) | Verified snapshots of UTF-8 JSON object files, with nested paths and collection attributes. |
@@ -221,6 +222,7 @@ required by PostgreSQL.
 - Connect, map tables, query, and configure SQL delegation. [PostgreSQL](postgres/README.md)
 - Map tables in a local database file and query them from Datalevin. [DuckDB](duckdb/README.md)
 - Query SQLite files with typed column mappings. [SQLite](sqlite/README.md)
+- Join columns from an existing dataset with native facts. [tech.ml.dataset](tmd/README.md)
 - Map issues and pull requests and configure API lookups. [GitHub](github/README.md)
 - Choose how to query file data, map exports, and size snapshot storage. [File queries](file/README.md)
 - Query and refresh application-owned facts. [Local relations](local/README.md)

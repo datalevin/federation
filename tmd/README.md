@@ -1,0 +1,73 @@
+# Query tech.ml.dataset data
+
+Use the `tech.ml.dataset` adapter to query an application-owned dataset with
+`d/q` and join its columns with native Datalevin facts or another source.
+The adapter scans the mapped columns in bounded batches.
+
+## Try it from the checkout
+
+Start a REPL with the optional `tech.ml.dataset` dependency.
+[Checkout setup](../README.md#develop-from-a-checkout)
+
+```sh
+clojure -Sdeps '{:aliases {:repl {:main-opts ["-r"]}}}' -M:test:tmd:repl
+```
+
+Declare the key columns and the types of the attributes you want to expose.
+Pass the dataset itself in the runtime profile.
+
+```clojure
+(require '[datalevin.core :as d]
+         '[datalevin.federation.tmd :as tmd]
+         '[tech.v3.dataset :as ds])
+
+(def dataset (ds/->dataset {:id [1 2 3]
+                            :name ["Ada" "Grace" "Edsger"]
+                            :score [12.5 nil 8.0]}))
+
+(def accepted
+  (tmd/accept-mapping
+    {:source-instance-id #uuid "ca5731ef-0718-4640-a76c-4e0bb04fce79"
+     :relation-id :analytics/people
+     :identity-attribute :person/id
+     :key [{:column :id :type :long}]
+     :attributes {:person/name {:column :name :type :string}
+                  :person/score {:column :score :type :double}}}))
+
+(def people
+  (tmd/source accepted {:dataset dataset :compute-context-id :app/people}))
+
+(d/q '[:find ?name ?score :in $people :where
+       [$people ?e :person/name ?name]
+       [$people ?e :person/score ?score]]
+     people)
+;; => #{["Ada" 12.5] ["Edsger" 8.0]}
+```
+
+Use the identity attribute to join a dataset row to native records with the
+same key and type. A composite key is returned as a tuple in declaration order.
+[Mixed-source query syntax](../README.md#how-queries-use-sources)
+
+## Keys, types, and snapshots
+
+- Column names can be keywords or strings. Each key tuple must be unique and
+  have a value in every key column. A missing or `nil` attribute cell produces
+  no fact. [Dataset columns and missing values](https://techascent.github.io/tech.ml.dataset/columns-readers-and-datatypes.html)
+- Declare logical types such as `:long`, `:double`, `:string`, `:boolean`,
+  `:uuid`, and `:bytes`. Signed fixed-width integers can be used as `:long`.
+  For `:instant`, a `java.time.Instant` must have exact millisecond precision.
+  Use `:data` for supported structured attribute values.
+- `source` eagerly copies the mapped columns and validates all keys. It needs
+  temporary memory for a key set during capture. Queries use the captured
+  columns directly and charge them against the `:retained-bytes` budget.
+- Create a new source from the same accepted mapping to refresh the dataset.
+  Keep the source UUID and key contract stable to preserve entity identity
+  across captures. Use the same source object for aliases of one capture.
+  Give distinct captures different `:compute-context-id` values when querying
+  them together.
+- Saved mapping definitions use provider `:tech.ml.dataset`. Supply the dataset
+  at runtime when reopening a mapping. [Persisted definitions](../README.md#persisted-definitions)
+
+```sh
+clojure -M:test:tmd datalevin.federation.tmd-test
+```

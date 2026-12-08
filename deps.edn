@@ -16,6 +16,8 @@
                     :extra-deps {org.duckdb/duckdb_jdbc {:mvn/version "2.0.1.0"}}}
            :sqlite {:extra-paths ["sqlite/src" "sqlite/test"]
                     :extra-deps {org.xerial/sqlite-jdbc {:mvn/version "3.54.1.0"}}}
+           :tmd {:extra-paths ["tmd/src" "tmd/test"]
+                 :extra-deps {techascent/tech.ml.dataset {:mvn/version "8.027"}}}
            :core {:replace-paths ["core/src"]
                   :extra-paths ["test" "core/test"]
                   :main-opts ["-m" "datalevin.federation.test-runner"

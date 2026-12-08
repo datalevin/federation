@@ -1,0 +1,135 @@
+(ns datalevin.federation.tmd-test
+  (:require [clojure.test :refer [deftest is testing]]
+            [datalevin.core :as d]
+            [datalevin.federation.entity-ref :as ref]
+            [datalevin.federation.tmd :as tmd]
+            [tech.v3.dataset :as ds]
+            [tech.v3.datatype :as dtype])
+  (:import [java.time Instant]
+           [java.util Date]))
+
+(def ^:private definition
+  {:source-instance-id #uuid "33dd083e-7df8-4fe5-bda1-9d8c8649e6b6"
+   :relation-id :test/people :identity-attribute :person/id
+   :key [{:column :id :type :long}]
+   :attributes {:person/name {:column :name :type :string}
+                :person/score {:column :score :type :double}
+                :person/active {:column :active :type :boolean}}})
+
+(defn- source [dataset declaration]
+  (tmd/source (tmd/accept-mapping declaration) {:dataset dataset :compute-context-id :test/tmd}))
+
+(defn- error-kind [f]
+  (try (f) nil (catch clojure.lang.ExceptionInfo e ((juxt :error :phase) (ex-data e)))))
+
+(deftest scans-typed-values-and-omits-missing-cells
+  (let [provider (source (ds/->dataset {:id (int-array [1 2 3 4])
+                                       :name ["Ada" "Grace" "Edsger" nil]
+                                       :score [1.25 nil 3.5 nil]
+                                       :active [false true nil false]}) definition)
+        query '{:find [?id ?active] :in [$s]
+                :where [[$s ?e :person/id ?id] [$s ?e :person/active ?active]]
+                :query-source {:limits {:batch-rows 1}}}]
+    (is (= #{[1 false] [2 true] [4 false]} (d/q query provider)))
+    (is (= #{[1 "Ada" 1.25] [3 "Edsger" 3.5]}
+           (d/q '[:find ?id ?name ?score :in $s :where
+                  [$s ?e :person/id ?id] [$s ?e :person/name ?name] [$s ?e :person/score ?score]] provider)))
+    (is (= #{[1] [2] [3] [4]}
+           (d/q '[:find ?id :in $s :where [$s _ :person/id ?id]] provider)))))
+
+(deftest joins-native-facts-and-compares-composite-identities
+  (let [declaration (assoc definition :key [{:column "tenant" :type :string} {:column :id :type :long}]
+                           :attributes {:person/name {:column :name :type :string}})
+        sample {"tenant" ["a" "b"] :id [42 42] :name ["Ada" "Grace"]}
+        provider (source (ds/->dataset sample) declaration)
+        reopened (source (ds/select-rows (ds/->dataset sample) [1 0]) declaration)
+        conn (d/create-conn nil {:staff/key {:db/valueType :db.type/tuple
+                                             :db/tupleTypes [:db.type/string :db.type/long]}}
+                            {:kv-opts {:inmemory? true}})]
+    (try
+      (d/transact! conn [{:staff/key ["a" 42] :staff/team "Research"}
+                         {:staff/key ["missing" 42] :staff/team "Other"}])
+      (is (= #{["Ada" "Research"]}
+             (d/q '[:find ?name ?team :in $ $s :where
+                    [?staff :staff/key ?key] [?staff :staff/team ?team]
+                    [$s ?e :person/id ?key] [$s ?e :person/name ?name]] @conn provider)))
+      (let [query '[:find ?e . :in $s ?key :where [$s ?e :person/id ?key]]
+            entity (d/q query provider ["a" 42])]
+        (is (= ["a" 42] (ref/key-tuple entity)))
+        (is (= entity (d/q query reopened ["a" 42]))))
+      (finally (d/close conn)))))
+
+(deftest snapshots-own-mutable-columns-and-output-values
+  (let [payload (byte-array [1 2 3])
+        dataset (ds/new-dataset [(ds/new-column :id (long-array [1]))
+                                 (ds/new-column :payload (object-array [payload]))])
+        declaration (assoc definition :attributes {:person/payload {:column :payload :type :bytes}})
+        provider (source dataset declaration)
+        ids '[:find ?id . :in $s :where [$s _ :person/id ?id]]
+        bytes '[:find ?payload . :in $s :where [$s _ :person/payload ?payload]]]
+    (dtype/set-value! (ds/column dataset :id) 0 2)
+    (is (= 2 (first (ds/column dataset :id))))
+    (aset-byte payload 0 (byte 9))
+    (is (= 1 (d/q ids provider)))
+    (let [^bytes returned (d/q bytes provider)]
+      (is (= [1 2 3] (vec returned)))
+      (aset-byte returned 1 (byte 9))
+      (is (= [1 2 3] (vec (d/q bytes provider)))))))
+
+(deftest accepts-dataset-scalars-without-lossy-coercion
+  (let [time (Instant/parse "2026-12-08T12:30:00.123Z")
+        dataset (ds/new-dataset [(ds/new-column :id [1])
+                                 (ds/new-column :wide (double-array [2.5]))
+                                 (ds/new-column :narrow (float-array [(float 1.5)]))
+                                 (ds/new-column :time [time])])
+        declaration (assoc definition :attributes {:person/wide {:column :wide :type :double}
+                                                    :person/narrow {:column :narrow :type :float}
+                                                    :person/time {:column :time :type :instant}})
+        provider (source dataset declaration)]
+    (is (= #{[2.5 (float 1.5) (Date/from time)]}
+           (d/q '[:find ?wide ?narrow ?time :in $s :where
+                  [$s ?e :person/wide ?wide] [$s ?e :person/narrow ?narrow] [$s ?e :person/time ?time]] provider)))))
+
+(deftest rejects-invalid-keys-columns-and-values
+  (let [declaration (assoc definition :attributes {:person/name {:column :name :type :string}})]
+    (doseq [[columns phase] [[{:id [1 1] :name ["A" "B"]} :identity]
+                             [{:id [1 nil] :name ["A" "B"]} :identity]
+                             [{:id [1 2]} :acquisition]
+                             [{:id [1 2] :name [10 20]} :values]]]
+      (testing (name phase)
+        (is (= [:query-source/invalid phase] (error-kind #(source (ds/->dataset columns) declaration))))))
+    (is (= [:query-source/invalid :mapping]
+           (error-kind #(tmd/accept-mapping (assoc declaration :key [])))))
+    (is (= [:query-source/invalid :values]
+           (error-kind #(source (ds/->dataset {:id [1] :time [(Instant/parse "2026-12-08T00:00:00.000001Z")]})
+                         (assoc declaration :attributes {:person/time {:column :time :type :instant}})))))))
+
+(deftest repeated-aliases-share-one-capture
+  (let [declaration (assoc definition :attributes {:person/name {:column :name :type :string}})
+        a (source (ds/->dataset {:id [1] :name ["Ada"]}) declaration)
+        b (source (ds/->dataset {:id [1] :name ["Grace"]}) declaration)
+        q '[:find ?name ?other :in $a $b :where
+            [$a ?e :person/id ?id] [$a ?e :person/name ?name]
+            [$b ?u :person/id ?id] [$b ?u :person/name ?other]]]
+    (is (= #{["Ada" "Ada"]} (d/q q a a)))
+    (is (= :query-source/invalid (first (error-kind #(d/q q a b)))))))
+
+(deftest empty-dataset-completes-a-scan
+  (let [dataset (ds/new-dataset [(ds/new-column :id (long-array 0))
+                                 (ds/new-column :name (object-array 0))])
+        declaration (assoc definition :attributes {:person/name {:column :name :type :string}})]
+    (is (empty? (d/q '[:find ?name :in $s :where [$s _ :person/name ?name]]
+                     (source dataset declaration))))))
+
+(deftest scan-budget-covers-mapped-columns-and-batches
+  (let [n 1200
+        dataset (ds/->dataset {:id (long-array (range n)) :score (double-array (range n))
+                               :unused (repeat n (apply str (repeat 8192 "x")))})
+        provider (source dataset (assoc definition :attributes {:person/score {:column :score :type :double}}))
+        q '{:find [?e] :in [$s] :where [[$s ?e :person/score 1199.0]]
+            :query-source {:limits {:retained-bytes 1048576 :batch-rows 64 :external-requests 0}}}
+        explain (d/explain {:run? true} q provider)]
+    (is (= 1 (:result-rows explain)))
+    (is (= n (get-in explain [:cursors 0 :metrics :read-rows])))
+    (is (= :query-source/limit
+           (first (error-kind #(d/q (assoc-in q [:query-source :limits :retained-bytes] 4096) provider)))))))
