@@ -177,17 +177,24 @@
                                        (when (= :string (pm/logical-type (get-in catalogs [(tables a) :columns c])))
                                          [(vars col) {:source (source-symbol a) :attribute (attribute (tables a) c)}])) (:outputs parsed)))})))
 
-(defn sources! [profile catalogs spec]
-  (let [source-id (UUID/randomUUID)
-        required (set/union (set (:source-tables spec))
+(defn required-tables [parsed]
+  (let [tables (into {} (:from parsed))]
+    (into (set (vals tables))
+          (keep (fn [[_ a c]] (get-in references [(tables a) c])))
+          (concat (columns (:where parsed)) (:outputs parsed)))))
+
+(defn routed-sources!
+  "Route each table to its owning profile and UUID, including FK targets."
+  [route catalogs spec]
+  (let [required (set/union (set (:source-tables spec))
                             (into #{} (mapcat (fn [[t cols]] (keep #(get-in references [t %]) cols))) (:columns spec)))
-        ;; Identity domains are independent of attributes, including self references.
+        ;; Foreign keys use the identity of the destination, across sources too.
         identities (into {} (map (fn [t] [t (pg/accept-mapping (catalogs t)
-                                                             {:source-instance-id source-id :relation-id (keyword "job" t)
+                                                             {:source-instance-id (:source-id (route t)) :relation-id (keyword "job" t)
                                                               :identity-attribute (attribute t "id") :attributes {}})]) required))
         accepted (into {} (map (fn [[t cols]]
                                 [t (pg/accept-mapping (catalogs t)
-                                      {:source-instance-id source-id :relation-id (keyword "job" t)
+                                      {:source-instance-id (:source-id (route t)) :relation-id (keyword "job" t)
                                        :identity-attribute (attribute t "id")
                                        :attributes (into {} (for [c cols :when (not= c "id")]
                                                              [(attribute t c)
@@ -195,4 +202,7 @@
                                                                 (let [type (get-in identities [target :identity :type])]
                                                                   {:column c :reference {:type type :domain (get-in type [:parameters :identity-domain-id])}})
                                                                 c)]))})]) (:columns spec)))]
-    (mapv #(pg/source (or (accepted %) (identities %)) profile) (:source-tables spec))))
+    (mapv #(pg/source (or (accepted %) (identities %)) (:profile (route %))) (:source-tables spec))))
+
+(defn sources! [profile catalogs spec]
+  (routed-sources! (constantly {:source-id (UUID/randomUUID) :profile profile}) catalogs spec))

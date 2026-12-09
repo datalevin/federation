@@ -18,6 +18,11 @@
                     :extra-deps {org.xerial/sqlite-jdbc {:mvn/version "3.54.1.0"}}}
            :tmd {:extra-paths ["tmd/src" "tmd/test"]
                  :extra-deps {techascent/tech.ml.dataset {:mvn/version "8.027"}}}
+           :dashboard-bench {:extra-paths ["dev/src"]
+                             :jvm-opts ["--add-opens=java.base/java.nio=ALL-UNNAMED"
+                                        "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
+                                        "--enable-native-access=ALL-UNNAMED"]
+                             :main-opts ["-m" "datalevin.federation.dashboard-bench"]}
            :core {:replace-paths ["core/src"]
                   :extra-paths ["test" "core/test"]
                   :main-opts ["-m" "datalevin.federation.test-runner"
@@ -92,6 +97,7 @@
                           :jvm-opts ["-Dclojure.compiler.direct-linking=true"]
                           :main-opts ["-m" "datalevin.federation.job-progress"]}
            :postgres-job-suite {:main-opts ["-m" "datalevin.federation.postgres-job-suite"]}
+           :postgres-job-split {:main-opts ["-m" "datalevin.federation.postgres-job-split"]}
            :postgres-job-native {:main-opts ["-m" "datalevin.federation.postgres-job-native"]}
            :postgres {:replace-paths ["core/src" "postgres/src"]
                       :extra-paths ["test" "postgres/test"]

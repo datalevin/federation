@@ -94,6 +94,19 @@
 
 (defn- measured [f] (attempt f))
 
+(defn executed-plan! [query args]
+  (attempt
+    #(let [plan (apply d/explain {:run? true} query args)
+           groups (group-by (juxt :source-symbol :dependent?) (:cursors plan))
+           cursor-totals
+           (mapv (fn [[[source dependent?] cursors]]
+                   {:source-symbol source :dependent? dependent? :cursors (count cursors)
+                    :metrics (reduce (partial merge-with (fn [a b] (when (and a b) (+' a b))))
+                                     (map :metrics cursors))})
+                 (sort-by key groups))]
+       {:cursor-totals cursor-totals
+        :plan (pr-str (dissoc plan :cursors))})))
+
 (defn- check! [expected actual]
   (when-not (= expected actual)
     (throw (ex-info "JOB result mismatch"
@@ -107,14 +120,14 @@
          (when-not (every? #(zero? (:live-sessions (pg/statistics %))) providers)
            (throw (ex-info "JOB source session leaked" {:error :benchmark/live-sessions}))))))
 
-(defn run-query! [profile options catalogs index {:keys [id] :as entry}]
-  (let [profile (assoc profile :max-row-bytes (:max-row-bytes options))
-        parsed (attempt #(sql/parse (:sql entry)))
+(defn run-routed-query!
+  [profile options catalogs index {:keys [id] :as entry} sources! explain?]
+  (let [parsed (attempt #(sql/parse (:sql entry)))
         ;; Original SQL is valid independently of adapter translation support.
         native-sql (if (= :ok (:status parsed)) (sql/sql-query (:result parsed) (:schema options) true)
                        (throw (ex-info "Original JOB SQL could not be parsed" {:query id})))
         setup (measured #(let [spec (sql/compile-query (:result parsed) catalogs)]
-                           {:spec spec :providers (sql/sources! profile catalogs spec)}))
+                           {:spec spec :providers (sources! spec)}))
         {:keys [spec providers]} (:result setup)
         query (when spec (assoc (:query spec) :timeout (:timeout-ms options)
                                 :query-source (cond-> {:limits (:limits options) :native-extrema (:native-extrema spec)}
@@ -151,12 +164,18 @@
                                (attempt #(check! (:result native-tuples) (:result adapter-tuples))))]
                    {:native (dissoc native-tuples :result) :adapter (some-> adapter-tuples (dissoc :result)) :check check}))
         valid? (and verified-aggregates? (or (not (:verify-tuples? options)) (= :ok (get-in tuples [:check :status]))))]
-    (merge (dissoc entry :sql)
+    (cond-> (merge (dissoc entry :sql)
            {:sql native-sql :query query :status (if valid? :ok :incomplete)
             :setup (dissoc setup :result) :warmups warmups
             :samples (mapv #(-> % (update :native dissoc :result) (update :adapter dissoc :result)) samples)
             :expected expected :aggregate-checks aggregate-checks :tuple-verification tuples
-            :source-statistics (mapv pg/statistics providers)})))
+            :source-statistics (mapv pg/statistics providers)})
+      (and explain? (some #(= :ok (get-in % [:adapter :status])) samples))
+      (assoc :executed-plan (executed-plan! query providers)))))
+
+(defn run-query! [profile options catalogs index entry]
+  (let [profile (assoc profile :max-row-bytes (:max-row-bytes options))]
+    (run-routed-query! profile options catalogs index entry #(sql/sources! profile catalogs %) false)))
 
 (defn summary [entries expected-count sample-count]
   (let [valid (filter #(= :ok (:status %)) entries)
@@ -195,7 +214,7 @@
         profile (merge profile {:compute-context-id :benchmark/job-suite :statement-timeout-ms (:timeout-ms options)
                                 :max-row-bytes (:max-row-bytes options)})
         parsed (mapv #(sql/parse (:sql %)) corpus)
-        tables (sort (set (mapcat #(map second (:from %)) parsed)))
+        tables (sort (into #{} (mapcat sql/required-tables) parsed))
         discovery (measured #(into {} (map (fn [t] [t (pg/discover profile [(:schema options) t])]) tables)))
         catalogs (:result discovery)
         report (atom {:format-version 1 :status :running :started-at (str (java.time.Instant/now)) :options options

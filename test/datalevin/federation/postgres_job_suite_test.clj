@@ -2,6 +2,7 @@
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is]]
+            [datalevin.federation.postgres-job-split :as split]
             [datalevin.federation.postgres-job-sql :as sql]
             [datalevin.federation.postgres-job-suite :as suite]
             [datalevin.federation.postgres-job-native :as native]))
@@ -70,6 +71,16 @@
       (is (= 295 (reduce + (map #(count (:outputs %)) parsed))))
       (is (= [:1a :1b :1c] (mapv :id (take 3 corpus))))
       (is (= :33c (:id (last corpus)))))))
+
+(deftest split-placement-covers-the-original-corpus
+  (when (.isDirectory (io/file (:corpus suite/defaults)))
+    (let [corpus (suite/corpus! suite/defaults)
+          parsed (into {} (map (juxt :id #(sql/parse (:sql %)))) corpus)
+          tables (into #{} (mapcat sql/required-tables) (vals parsed))
+          sources (fn [id] (into #{} (map (comp split/placement second)) (:from (parsed id))))]
+      (is (= tables (set (keys split/placement))))
+      (is (= #{:titles} (sources :1a)))
+      (is (= #{:people :titles} (sources :6a))))))
 
 (deftest corrected-native-control-keeps-unmatched-work-out-of-totals
   (let [reference {:results [{:id :1a :status :ok :samples [{:adapter {:status :ok :elapsed-ns 20}}]}

@@ -7,6 +7,51 @@ reads the same existing PostgreSQL database. The runners measure
 client wall time, check answers against PostgreSQL, save results and plans,
 and stop the services they start.
 
+## Run split-source JOB
+
+The split runner uses the original JOB SQL and a fixed placement of complete
+tables across two PostgreSQL sources. It compares aggregate answers and
+distinct projected tuples with a centralized PostgreSQL copy. The adapter
+uses normal federation planning with a separate read session per source.
+
+Prepare two benchmark databases from the same static import described in
+[Prepare the data and connection](#prepare-the-data-and-connection). Copy the
+assigned tables with their primary keys and lookup indexes. For example,
+dump each group with one `pg_dump --table` selector per table and restore it
+into its own database. Use the same schema name and collation on both sources
+and the centralized oracle. Run
+`ANALYZE` after loading each copy and keep all three databases static during
+the run.
+
+| Source | Tables |
+| --- | --- |
+| People | `aka_name`, `cast_info`, `char_name`, `comp_cast_type`, `complete_cast`, `name`, `person_info`, `role_type` |
+| Titles | `aka_title`, `company_name`, `company_type`, `info_type`, `keyword`, `kind_type`, `link_type`, `movie_companies`, `movie_info`, `movie_info_idx`, `movie_keyword`, `movie_link`, `title` |
+
+Set `POSTGRES_JOB_URL` to the centralized oracle and configure both source
+URLs. Each prefix also accepts optional `_USER` and `_PASSWORD` variables.
+Use read-only credentials for the benchmark.
+
+```sh
+export POSTGRES_JOB_URL='jdbc:postgresql://127.0.0.1:5432/job'
+export POSTGRES_JOB_PEOPLE_URL='jdbc:postgresql://127.0.0.1:5433/job_people'
+export POSTGRES_JOB_TITLES_URL='jdbc:postgresql://127.0.0.1:5434/job_titles'
+
+clojure -M:postgres-job:postgres-job-split \
+  '{:queries [:1a :6a] :timeout-ms 30000}' benchmarks/job/.work/split-smoke.edn
+```
+
+Query `1a` runs on the titles source and `6a` joins both sources. Omit
+`:queries` to attempt all 113 queries. Use `:samples` and `:warmups` for
+repeated measurements, `:schema` for a shared schema other than `public`,
+and `:explain? false` to skip the separate executed-plan pass. The runner
+checkpoints to a fresh EDN report and records matched timings, errors, and
+coverage for cross-source and single-source queries. The plan pass records
+selected steps and cursor totals grouped by source and input dependency.
+Native timings come from the centralized oracle. Keep `:verify-tuples?`
+enabled for the additional tuple check, or use `:verify-tuples? false` for an
+aggregate-only pass.
+
 ## Current adapter results
 
 The guarded demand and native-text MIN compiler is integrated into the
