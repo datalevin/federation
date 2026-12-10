@@ -284,3 +284,12 @@
                              [(< ?a ?b)] [(ground 50) ?b]])))))
     (testing "a predicate core rejects still reaches core"
       (is (thrown? Exception (d/q '[:find ?n :in $s :where [$s ?e :person/name ?n] [(in ?n "Ada")]] provider))))))
+
+(deftest scans-stop-at-the-query-deadline
+  (let [n 200000
+        provider (source (ds/->dataset {:id (long-array (range n)) :name (mapv #(str "n" %) (range n))})
+                         (assoc definition :attributes {:person/name {:column :name :type :string}}))
+        query '{:find [?e ?n] :in [$s] :where [[$s ?e :person/name ?n]] :timeout 5}]
+    (is (= :query/timeout
+           (try (d/q query provider) nil
+                (catch clojure.lang.ExceptionInfo e (:error (ex-data e))))))))

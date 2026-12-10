@@ -368,12 +368,13 @@
         n (count types)
         ^ResultSet result (:result opened)]
     (loop []
-      (active! context state)
       (let [{:keys [queue exhausted?]} @state]
         (cond
           (seq queue) (peek queue)
           exhausted? nil
-          (.next result)
+          ;; Check cancellation per stretch of rows; fetch! checks per batch.
+          (do (when (zero? (bit-and (long (:read-rows @metrics)) 255)) (active! context state))
+              (.next result))
           (let [values (loop [i 0 values (transient [])]
                          (if (= i n)
                            (persistent! values)
@@ -394,6 +395,7 @@
   (max 65536 (quot (long (get-in request [:limits :retained-bytes] 0)) 16)))
 
 (defn- fetch! [{:keys [context plan state metrics dependent? window] :as cursor} max-rows max-bytes]
+  (active! context state)
   (let [columns (:columns plan)
         first-entry (next-entry! cursor)
         charge (fn [rows ids] (if dependent? (spi/batch-charge-bytes columns rows ids)

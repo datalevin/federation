@@ -55,6 +55,19 @@
                         ;; The application keeps the captured dataset unchanged.
                         :observed-at-ms (System/currentTimeMillis) :valid-for-ms nil})))
 
+(defn- throttled
+  "A check that runs f on every nth call, so a scan checks cancellation per
+  stretch of rows or values rather than per value."
+  [^long n f]
+  (let [calls (long-array 1)]
+    (fn
+      ([] (let [i (inc (aget calls 0))]
+            (aset calls 0 i)
+            (when (zero? (rem i n)) (f))))
+      ([_] (let [i (inc (aget calls 0))]
+             (aset calls 0 i)
+             (when (zero? (rem i n)) (f)))))))
+
 (defn- active! [state control]
   (spi/check-active! control)
   (when (:cancelled? @state) (fail! :query-source/cancelled :execution))
@@ -248,14 +261,14 @@
 (defn- next-entry! [{:keys [project tasks n state session-state metrics control]}]
   (let [project @project]
     (loop []
-      (active! session-state control)
       (let [{:keys [queue index]} @state
             index (long index)]
         (cond
           (seq queue) (peek queue)
           (= index n) nil
           :else
-          (let [[row candidates] (if tasks (nth tasks index) [index nil])
+          (let [_ (when (zero? (bit-and index 255)) (active! session-state control))
+                [row candidates] (if tasks (nth tasks index) [index nil])
                 entries (project row candidates)]
             (swap! metrics update :read-rows inc)
             (swap! state assoc :index (inc index)
@@ -272,7 +285,8 @@
 
 (defn- fetch! [{:keys [columns state session-state control metrics n dependent? window-cap] :as cursor} max-rows max-bytes]
   (let [check! #(active! session-state control)
-        observe! (fn [_] (check!))
+        ;; Sizing and copying visit every value; check per stretch of them.
+        observe! (throttled 4096 check!)
         first-entry (next-entry! cursor)
         ;; Charge the detached rows. A borrowed subvector may pin its parent.
         row-charge (fn [[row binding-id]]
@@ -292,23 +306,22 @@
         reservation (when (pos? first-charge)
                       (spi/reserve! control {:retained-bytes window :in-flight-batches 1}))]
     (try
-      (let [[rows ids]
+      ;; The batch charge is its fixed overhead plus a sum over rows, so the
+      ;; running total is the charge of the owned batch, as core recomputes.
+      (let [[rows ids bytes]
             (if first-entry
               (loop [rows [] ids [] bytes 0]
                 (if (= (count rows) max-rows)
-                  [rows ids]
+                  [rows ids bytes]
                   (if-let [entry (next-entry! cursor)]
                     (let [candidate (if (empty? rows) first-charge (+' bytes (row-charge entry)))]
                       (if (> candidate window)
-                        [rows ids]
-                        (let [owned (value/owned-copy (first entry) check!)]
+                        [rows ids bytes]
+                        (let [owned (value/owned-copy (first entry) observe!)]
                           (swap! state update :queue pop)
                           (recur (conj rows owned) (conj ids (second entry)) (long candidate)))))
-                    [rows ids])))
-              [[] []])
-            bytes (if dependent?
-                    (spi/batch-charge-bytes columns rows ids)
-                    (value/batch-charge-bytes columns rows observe!))
+                    [rows ids bytes])))
+              [[] [] first-charge])
             {:keys [index queue]} @state
             exhausted? (and (= n index) (empty? queue))]
         (check!)
@@ -366,7 +379,8 @@
                                                              (* 3 (value/value-charge inputs)))})]
           (try
             (let [tasks (tasks data plan inputs)
-                  cursor (->Cursor control (atom (row-projector data identity-attribute plan #(active! state control)))
+                  cursor (->Cursor control (atom (row-projector data identity-attribute plan
+                                                                (throttled 4096 #(active! state control))))
                                    tasks (:columns plan) (if tasks (count tasks) (:rows data))
                                    (boolean (seq requires)) (window-cap request) (atom {:index 0}) state
                                    (atom {:batches 0 :rows 0 :charged-bytes 0 :read-rows 0 :read-bytes nil
