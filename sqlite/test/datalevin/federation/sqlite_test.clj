@@ -9,6 +9,11 @@
             [datalevin.util :as u])
   (:import [java.sql DriverManager SQLException]))
 
+(require '[datalevin.query.source :as spi]
+         '[datalevin.query.source.batch :as batch]
+         '[datalevin.query.source.contract :as contract]
+         '[datalevin.query.source.control :as control])
+
 (def ^:dynamic *profile* nil)
 (def ^:dynamic *source-id* nil)
 
@@ -99,7 +104,10 @@
         q '[:find ?e :in $s ?key :where [$s ?e :item/key ?key]]]
     (is (= 1 (count (d/q q source [1 "ok"]))))
     (sql! "INSERT INTO dyn VALUES ('wrong class', 'bad')")
-    (is (= :query-source/invalid (category #(d/q q source [1 "ok"]))))))
+    ;; A lookup never selects the mistyped key; a scan that reads it fails.
+    (is (= 1 (count (d/q q source [1 "ok"]))))
+    (is (= :query-source/invalid
+           (category #(d/q '[:find ?key :in $s :where [$s _ :item/key ?key]] source))))))
 
 (deftest detects-schema-drift-and-bounds-dynamic-values
   (let [accepted (orders)
@@ -193,3 +201,61 @@
                     [?w :want/tag ?tag] [$s ?e :tag/id ?tag] [$s ?e :tag/title ?title]]
                   @conn tags)))
       (finally (d/close conn)))))
+
+(deftest pushes-known-values-into-sql
+  (sql! "CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE, score REAL, tag BLOB)"
+        "WITH RECURSIVE g(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM g WHERE i < 999)
+         INSERT INTO people SELECT i, 'p' || i, i * 0.5, CAST(i AS TEXT) FROM g"
+        "UPDATE people SET name = 'Ada', tag = X'00FF' WHERE id = 7"
+        "CREATE INDEX people_name ON people (name)")
+  (let [source (sqlite/source (accept "people" :test/people :person/id
+                                      {:person/name "name" :person/score "score" :person/tag "tag"}) *profile*)
+        read-rows #(reduce + (map (fn [c] (get-in c [:metrics :read-rows]))
+                                  (:cursors (d/explain {:run? true} % source))))]
+    (is (= #{[7]} (d/q '[:find ?id :in $s :where [$s ?e :person/name "Ada"] [$s ?e :person/id ?id]] source)))
+    ;; NOCASE selects "Ada" for "ADA"; Datalevin equality still rejects it.
+    (is (empty? (d/q '[:find ?e :in $s :where [$s ?e :person/name "ADA"]] source)))
+    (is (= 1 (read-rows '[:find ?e :in $s :where [$s ?e :person/name "ADA"]])))
+    (is (= #{[3]} (d/q '[:find ?id :in $s ?v :where [$s ?e :person/score ?v] [$s ?e :person/id ?id]] source 1.5)))
+    (is (= 1 (read-rows '[:find ?e :in $s :where [$s ?e :person/score 1.5]])))
+    (is (= #{[7]} (d/q '[:find ?id :in $s ?t :where [$s ?e :person/tag ?t] [$s ?e :person/id ?id]]
+                       source (byte-array [0 -1]))))
+    ;; A constant of another type cannot match and is not pushed down.
+    (is (empty? (d/q '[:find ?e :in $s :where [$s ?e :person/score 1]] source)))))
+
+(deftest batched-lookups-observe-cancellation
+  (sql! "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)"
+        "WITH RECURSIVE g(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM g WHERE i < 99)
+         INSERT INTO items SELECT i, 'item' || i FROM g")
+  (let [source (sqlite/source (accept "items" :test/items :item/id {:item/label "label"}) *profile*)
+        info (spi/-source-info source)
+        ctl (control/create {:limits {}})
+        common {:control ctl :limits (control/limits ctl) :query-id (random-uuid)
+                :authorization {:principal-id :test} :spi-version 2 :features #{} :consistency :snapshot
+                :source-descriptors [info] :region-id 0 :scope-id (get-in info [:scope :id])}
+        session (spi/-open-session source common)
+        input {:variable '?id :type :long :nullable? false}]
+    (try
+      (let [alternative (->> (spi/-plan-source source session
+                               (merge common {:source-descriptor info :source-symbol '$s :bindings {}
+                                              :available-inputs [input]
+                                              :clauses [{:id 0 :kind :pattern
+                                                         :terms [[:var '?e] [:const :item/id] [:var '?id]]}]}))
+                             :alternatives (filter #(seq (:requires %))) first)
+            cursor (spi/-open-cursor session
+                     (assoc (contract/cursor-request common '$s (:definition-fingerprint info) alternative)
+                            :bindings (mapv #(hash-map :binding-id % :values [(* 2 %)]) (range 64))))
+            fetch! #(let [request {:control ctl :max-rows 8 :max-bytes 1048576}
+                          b (spi/-next-batch! cursor request)]
+                      (batch/accept! {:control ctl} (:columns alternative) true request b identity))
+            first-batch (fetch!)]
+        (is (= 8 (:row-count first-batch)))
+        (is (= (range 8) (:binding-ids first-batch)))
+        (when-let [token (:reservation first-batch)] (spi/release! token))
+        (spi/-cancel-session! session {:error :query-source/cancelled :phase :fetch})
+        (control/cancel! ctl {:error :query-source/cancelled :phase :fetch})
+        (is (= :query-source/cancelled (category fetch!))))
+      (finally
+        (spi/-close-session! session)
+        (control/close! ctl)
+        (is (every? zero? (vals (dissoc (control/usage ctl) :external-requests))))))))

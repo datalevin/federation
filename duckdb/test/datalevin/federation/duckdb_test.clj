@@ -135,16 +135,23 @@
     (is (= #{["ok"] ["Grace"]} (d/q q small)))))
 
 (deftest streams-an-attribute-larger-than-the-query-memory-budget
-  (sql! "CREATE TABLE messages (id BIGINT PRIMARY KEY, label VARCHAR)"
-        "INSERT INTO messages SELECT id, CASE WHEN id = 11999 THEN 'selected' ELSE repeat('x', 256) END
-         FROM range(12000) AS generated(id)")
-  (let [accepted (accept ["main" "messages"] :test/messages :message/id {:message/label "label"})
+  (sql! "CREATE TABLE messages (id BIGINT PRIMARY KEY, label VARCHAR, weight DECIMAL(18,2))"
+        "INSERT INTO messages SELECT id, CASE WHEN id = 11999 THEN 'selected' ELSE repeat('x', 256) END,
+         id + 0.5 FROM range(40000) AS generated(id)")
+  (let [accepted (accept ["main" "messages"] :test/messages :message/id
+                         {:message/label "label" :message/weight "weight"})
         source (duckdb/source accepted (assoc *profile* :max-row-bytes 512))
-        query '{:find [?e] :in [$s] :where [[$s ?e :message/label "selected"]]
-                :query-source {:limits {:retained-bytes 1048576 :batch-rows 64}}}
-        explain (d/explain {:run? true} query source)]
-    (is (= 1 (:result-rows explain)))
-    (is (= 12000 (get-in explain [:cursors 0 :metrics :read-rows])))))
+        limits {:query-source {:limits {:retained-bytes 1048576 :batch-rows 64}}}
+        ;; DECIMAL constants are matched in the JVM, so the scan reads every row.
+        scan (d/explain {:run? true} (merge '{:find [?e] :in [$s]
+                                              :where [[$s ?e :message/weight 39999.50M]]} limits) source)
+        lookup (d/explain {:run? true} (merge '{:find [?e] :in [$s]
+                                                :where [[$s ?e :message/label "selected"]]} limits) source)]
+    (is (= 1 (:result-rows scan)))
+    (is (= 40000 (get-in scan [:cursors 0 :metrics :read-rows])))
+    ;; The known label is filtered in DuckDB.
+    (is (= 1 (:result-rows lookup)))
+    (is (= 1 (get-in lookup [:cursors 0 :metrics :read-rows])))))
 
 (deftest batches-composite-dependent-lookups
   (sql! "CREATE TABLE cells (r INTEGER, c VARCHAR, v INTEGER, PRIMARY KEY (r, c))"

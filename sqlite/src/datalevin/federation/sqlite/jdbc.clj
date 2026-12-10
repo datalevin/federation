@@ -82,17 +82,11 @@
 
 (def ^:private storage-class {:long "integer", :string "text", :bytes "blob"})
 
-(defn- verify! [context {:keys [table primary-key columns strict? rowid-key?]}]
-  ;; NOT NULL and PRIMARY KEY do not enforce storage class on ordinary SQLite
-  ;; tables. Check these keys before planning can rely on SQL equality.
-  (when-not (or strict? rowid-key?)
-    (let [checks (map #(str "typeof(" (jdbc/identifier %) ") <> ?") primary-key)
-          types (mapv #(storage-class (logical-type (get-in columns [% :sql-type]))) primary-key)
-          found (jdbc/rows! context :acquisition
-                  (str "SELECT 1 FROM " (jdbc/relation table) " WHERE " (str/join " OR " checks) " LIMIT 1")
-                  types (constantly true))]
-      (ensure! (empty? found) :acquisition))))
-
+;; NOT NULL and PRIMARY KEY do not enforce storage class on ordinary tables.
+;; Every value read is checked instead: projection and scalar reject a
+;; mismatched class, and a typed equality lookup cannot select a key whose
+;; class differs from the type it was bound with. A query fails on such a row
+;; when it reads it, without scanning the table first.
 (defn- projection [column type maximum]
   (let [column (jdbc/identifier column)]
     (if (#{:string :bytes} type)
@@ -123,5 +117,6 @@
 (def engine
   {:provider :sqlite :domain-tag :sqlite/table :label "SQLite"
    :key-types #{:long :string :bytes} :logical-type logical-type
+   :filter-types #{:long :string :bytes :double}
    :catalog-keys [:encoding :strict? :rowid-key?]
-   :connect! connect! :catalog! catalog! :verify! verify! :projection projection :scalar scalar})
+   :connect! connect! :catalog! catalog! :projection projection :scalar scalar})

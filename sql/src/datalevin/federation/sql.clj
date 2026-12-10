@@ -4,6 +4,7 @@
             [datalevin.federation.entity-ref :as ref]
             [datalevin.federation.fingerprint :as fp]
             [datalevin.federation.mapping :as mapping]
+            [datalevin.federation.pattern :as pattern]
             [datalevin.federation.sql.jdbc :as jdbc :refer [ensure! fail!]]
             [datalevin.federation.sql.mapping :as sm]
             [datalevin.query.source :as spi]
@@ -11,7 +12,7 @@
   (:import [java.lang AutoCloseable]
            [java.sql ResultSet]
            [java.util UUID]
-           [datalevin.utl QueryKey QueryKey$KeyMap]))
+           [datalevin.utl QueryKey$KeyMap]))
 
 (set! *warn-on-reflection* true)
 
@@ -69,34 +70,35 @@
       (and (= :var tag) (not known?) (some #{input} (:available-inputs request)))
       {:kind kind :requires [input]})))
 
-(defn- plans [descriptor request clause]
+(defn- value-filter
+  "A known value of a non-identity attribute, as [value], when SQL equality on
+  its type selects every row that Datalevin equality would. Collations may
+  select more; pattern/match still decides each fact."
+  [engine request term column]
+  (let [[tag x] term
+        known? (or (= :const tag) (and (= :var tag) (contains? (:bindings request) x)))
+        known (if (= :const tag) x (get (:bindings request) x))]
+    (when (and known? (contains? (:filter-types engine) (:type column))
+               (value/matches-type? (:type column) known))
+      [known])))
+
+(defn- plans [engine descriptor request clause]
   (let [terms (:terms clause)
         attribute (second (nth terms 1))
         columns (pattern-columns descriptor clause)
         output (output-columns terms columns)
+        identity? (= attribute (get-in descriptor [::accepted :identity :attribute]))
         base (merge (select-keys request (conj route-keys :bindings))
                     {:clause clause :attribute attribute :columns output
-                     :definition-fingerprint (:definition-fingerprint descriptor)})
-        identity? (= attribute (get-in descriptor [::accepted :identity :attribute]))]
+                     :definition-fingerprint (:definition-fingerprint descriptor)}
+                    (when-let [v (and (not identity?) (value-filter engine request (nth terms 2) (nth columns 2)))]
+                      {:value-filter v}))]
     (mapv (fn [path]
             (merge base path {:id (keyword (name (:kind path)) (str (:id clause)))}))
           (remove nil? [{:kind :attribute-enumeration :requires []}
                         (lookup request (first terms) (first columns) :entity-lookup)
                         (when identity?
                           (lookup request (nth terms 2) (nth columns 2) :value-lookup))]))))
-
-(defn- match-row [bindings terms fact]
-  (reduce (fn [bound [[tag x] v]]
-            (when bound
-              (case tag
-                :ignore bound
-                :const (when (QueryKey/equiv x v) bound)
-                :var (if (contains? bound x)
-                       (when (if (contains? bindings x)
-                               (QueryKey/equals (get bound x) v)
-                               (QueryKey/equiv (get bound x) v))
-                         bound)
-                       (assoc bound x v))))) bindings (map vector terms fact)))
 
 (defn- key-condition [primary-key n]
   (let [one (str/join " AND " (map #(str (jdbc/identifier %) " = ?") primary-key))]
@@ -106,19 +108,28 @@
       (str (jdbc/identifier (first primary-key)) " IN (" (str/join ", " (repeat n "?")) ")")
       :else (str "(" (str/join " OR " (repeat n (str "(" one ")"))) ")"))))
 
-(defn- query-spec [engine {:keys [accepted]} {:keys [attribute clause]} keys maximum]
-  (let [{:keys [table primary-key columns]} (:requirements accepted)
+(defn- fields
+  "Selected columns, their logical types, and whether keys are selected."
+  [engine {:keys [accepted]} {:keys [attribute clause]}]
+  (let [{:keys [primary-key columns]} (:requirements accepted)
         attr-column (get-in accepted [:attributes attribute :extraction :expression 1])
         ;; A scan of `[_ attr ?v]` needs neither key columns nor entity refs.
         key? (or (nil? attr-column) (not= :ignore (ffirst (:terms clause))))
-        fields (cond-> (if key? primary-key []) attr-column (conj attr-column))
-        types (mapv #((:logical-type engine) (get-in columns [% :sql-type])) fields)
+        names (cond-> (if key? primary-key []) attr-column (conj attr-column))]
+    {:names names :key? key? :attr-column attr-column
+     :types (mapv #((:logical-type engine) (get-in columns [% :sql-type])) names)}))
+
+(defn- query-spec [engine {:keys [accepted] :as view} {:keys [value-filter] :as plan} keys maximum]
+  (let [{:keys [table primary-key]} (:requirements accepted)
+        {:keys [names types key? attr-column]} (fields engine view plan)
+        attr (when attr-column (jdbc/identifier attr-column))
         conditions (cond-> (if (seq keys) [(key-condition primary-key (count keys))] [])
-                     attr-column (conj (str (jdbc/identifier attr-column) " IS NOT NULL")))
-        sql (str "SELECT " (str/join ", " (map #((:projection engine) %1 %2 maximum) fields types))
+                     attr (conj (str attr (if value-filter " = ?" " IS NOT NULL"))))
+        sql (str "SELECT " (str/join ", " (map #((:projection engine) %1 %2 maximum) names types))
                  " FROM " (jdbc/relation table)
                  (when (seq conditions) (str " WHERE " (str/join " AND " conditions))))]
-    {:sql sql :parameters (into [] cat keys) :types types :key-count (if key? (count primary-key) 0)
+    {:sql sql :parameters (cond-> (into [] cat keys) (and attr value-filter) (into value-filter))
+     :types types :key-count (if key? (count primary-key) 0)
      :identity? (nil? attr-column) :catalog (select-keys (:requirements accepted) (:catalog-keys engine))}))
 
 (defn- lookup-key
@@ -131,7 +142,7 @@
 (defn- routes
   "Candidate bindings for fetched rows. Lookups index candidates by their exact
   key tuple, so a row returned through a collation or an IN list only reaches
-  the bindings that denote its key. match-row still decides each fact."
+  the bindings that denote its key. pattern/match still decides each fact."
   [{:keys [kind requires key-value] :as plan} key-count inputs]
   (let [candidate (fn [binding-id bindings supplied]
                     {:binding-id binding-id :bindings bindings
@@ -176,10 +187,10 @@
     (into []
           (keep (fn [{:keys [binding-id bindings entity]}]
                   ;; Test the value before paying for an entity reference.
-                  (when (match-row bindings value-term [v])
+                  (when (pattern/match bindings value-term [v])
                     (let [e (when entity?
                               (or entity @built (vreset! built (make-ref key))))]
-                      (when-let [matched (match-row bindings terms [e attribute v])]
+                      (when-let [matched (pattern/match bindings terms [e attribute v])]
                         [(mapv #(get matched (:variable %)) columns) binding-id])))))
           candidates)))
 
@@ -293,10 +304,13 @@
                    (min (:max-binding-bytes constraints) (get-in request [:limits :binding-bytes])))
             (fail! :query-source/limit :open)))
       (ensure! (not (contains? open :bindings)) :open))
-    (let [maximum (get-in context [:profile :max-row-bytes])
+    (let [maximum (long (get-in context [:profile :max-row-bytes]))
           key-count (count (get-in view [:accepted :requirements :primary-key]))
-          token (spi/reserve! control {:retained-bytes (+ 4096 (* 8 maximum (inc key-count))
-                                                         (* 256 (count inputs))
+          ;; Only TEXT/BLOB-like values can approach max-row-bytes. One read
+          ;; holds the transferred bytes and the decoded value.
+          read-bytes (reduce + (map #(if (#{:string :bytes} %) (* 4 maximum) 64)
+                                    (:types (fields (:engine context) view plan))))
+          token (spi/reserve! control {:retained-bytes (+ 4096 read-bytes (* 256 (count inputs))
                                                          (* 3 (value/value-charge [plan inputs])))})]
       (try
         (let [routes (routes plan key-count inputs)
@@ -409,7 +423,7 @@
                   :properties {:replay :identical :ordering [] :blocking-state :none}
                   :estimate (estimate (boolean (seq requires)))
                   :explain {:label (str (:label engine) " table access")}}))
-             (mapcat #(plans descriptor request %) (filter #(= :pattern (:kind %)) (:clauses request))))})))
+             (mapcat #(plans engine descriptor request %) (filter #(= :pattern (:kind %)) (:clauses request))))})))
 
 (defn source
   "Reopen an accepted table mapping without I/O."

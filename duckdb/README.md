@@ -65,7 +65,9 @@ with a native database, include both in `:in` and bind a common business key.
   metadata. Each query rechecks the primary key and mapped column metadata.
   Accept a fresh mapping after changing those definitions. Saved mappings use
   the provider keyword `:duckdb`. [Persisted definitions](../README.md#persisted-definitions)
-- SQL handles column projection, non-null filtering, and primary-key equality.
+- SQL handles column projection, non-null filtering, primary-key equality, and
+  equality with a known attribute value of an integer, `VARCHAR`, `BOOLEAN`,
+  `UUID`, or `DOUBLE` column. Results still follow Datalevin equality.
   Datalevin evaluates joins and other query clauses. A dependent lookup issues
   one prepared query for up to 256 keys. `d/explain` reports the selected access and actual
   cursor work with `{:run? true}`.

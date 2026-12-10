@@ -192,7 +192,30 @@
     (is (= #{["Edsger"]} (d/q q provider ["a" 2])))
     (is (empty? (d/q q provider ["b" 2])))
     (is (= #{["second"]} (d/q q payloads (byte-array [3]))))
-    (is (empty? (d/q q payloads (byte-array [1]))))))
+    (is (empty? (d/q q payloads (byte-array [1]))))
+    (testing "references look up their row"
+      (let [entity-of '[:find ?e . :in $s ?key :where [$s ?e :person/id ?key]]
+            by-ref '[:find ?name :in $s ?e :where [$s ?e :person/name ?name]]]
+        (is (= #{["Edsger"]} (d/q by-ref provider (d/q entity-of provider ["a" 2]))))
+        (is (= #{["second"]} (d/q by-ref payloads (d/q entity-of payloads (byte-array [3])))))))))
+
+(deftest rejects-duplicate-and-unencodable-general-keys
+  (let [declaration (assoc definition :attributes {:person/name {:column :name :type :string}})
+        composite (assoc declaration :key [{:column :tenant :type :string} {:column :id :type :long}])]
+    (doseq [[label columns decl]
+            [["duplicate string" {:id ["a" "a"] :name ["A" "B"]} (assoc declaration :key [{:column :id :type :string}])]
+             ["duplicate composite" {:tenant ["a" "a"] :id [1 1] :name ["A" "B"]} composite]
+             ["missing composite part" {:tenant ["a" nil] :id [1 2] :name ["A" "B"]} composite]
+             ["unpaired surrogate" {:id ["a" "\ud800"] :name ["A" "B"]} (assoc declaration :key [{:column :id :type :string}])]
+             ["oversized key" {:id ["a" (apply str (repeat 1048576 "x"))] :name ["A" "B"]}
+              (assoc declaration :key [{:column :id :type :string}])]]]
+      (testing label
+        (is (= [:query-source/invalid :identity] (error-kind #(source (ds/->dataset columns) decl))))))
+    (testing "distinct doubles stay distinct keys"
+      (let [provider (source (ds/->dataset {:id [0.0 -0.0] :name ["pos" "neg"]})
+                             (assoc declaration :key [{:column :id :type :double}]))]
+        (is (= #{["neg"]} (d/q '[:find ?name :in $s ?id :where [$s ?e :person/id ?id] [$s ?e :person/name ?name]]
+                               provider -0.0)))))))
 
 (deftest rejects-unsigned-64-bit-longs
   (is (= [:query-source/invalid :acquisition]

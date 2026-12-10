@@ -103,11 +103,13 @@
                             (fn [^ResultSet rs]
                               [(.getString rs 1) {:sql-type (.getString rs 2)
                                                   :nullable? (= "YES" (.getString rs 3))}]))
-        key (jdbc/rows! context phase
-              "SELECT unnest(constraint_column_names) FROM duckdb_constraints()
-               WHERE database_name = current_database() AND schema_name = ? AND table_name = ?
-                 AND constraint_type = 'PRIMARY KEY'"
-              table (fn [^ResultSet rs] (.getString rs 1)))]
+        ;; Read the key columns as one list to keep their declared order.
+        key (or (first (jdbc/rows! context phase
+                         "SELECT constraint_column_names FROM duckdb_constraints()
+                          WHERE database_name = current_database() AND schema_name = ? AND table_name = ?
+                            AND constraint_type = 'PRIMARY KEY'"
+                         table (fn [^ResultSet rs] (mapv str (.getArray (.getArray rs 1))))))
+                [])]
     ;; A table always has columns; none means no such table.
     (when (seq columns)
       {:table table :columns (into {} columns) :primary-key key})))
@@ -146,6 +148,7 @@
 (def engine
   {:provider :duckdb :domain-tag :duckdb/table :label "DuckDB"
    :key-types #{:long :string :boolean :uuid} :logical-type logical-type
+   :filter-types #{:long :string :boolean :uuid :double}
    :valid-path? #(not (str/includes? % ";"))
    :profile-defaults {:idle-ms 5000} :valid-profile? #(nat-int? (:idle-ms %))
    :connect! connect! :disconnect! disconnect! :catalog! catalog! :projection projection :scalar scalar})

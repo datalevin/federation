@@ -1,12 +1,12 @@
 (ns datalevin.federation.tmd
   "Columnar tech.ml.dataset snapshots for Datalevin queries."
   (:require [datalevin.federation.mapping :as mapping]
+            [datalevin.federation.pattern :as pattern]
             [datalevin.federation.tmd.mapping :as tm :refer [ensure! fail!]]
             [datalevin.federation.tmd.snapshot :as snapshot]
             [datalevin.query.source :as spi]
             [datalevin.query.source.value :as value])
-  (:import [java.util UUID]
-           [datalevin.utl QueryKey]))
+  (:import [java.util UUID]))
 
 (def accept-mapping
   "Accept a declared dataset key and column mappings without reading data."
@@ -67,19 +67,6 @@
                         (when (= attribute identity-attribute)
                           (lookup request (nth terms 2) (nth columns 2) :value-lookup))]))))
 
-(defn- match-row [bindings terms fact]
-  (reduce (fn [bound [[tag x] v]]
-            (when bound
-              (case tag
-                :ignore bound
-                :const (when (QueryKey/equiv x v) bound)
-                :var (if (contains? bound x)
-                       (when (if (contains? bindings x)
-                               (QueryKey/equals (get bound x) v)
-                               (QueryKey/equiv (get bound x) v))
-                         bound)
-                       (assoc bound x v))))) bindings (map vector terms fact)))
-
 (defn- candidate [binding-id bindings kind supplied]
   ;; A row found through a reference denotes that reference exactly.
   {:binding-id binding-id :bindings bindings :entity (when (= :entity-lookup kind) supplied)})
@@ -116,10 +103,10 @@
           (into []
                 (keep (fn [{:keys [binding-id bindings entity]}]
                         ;; Test the value before paying for an entity reference.
-                        (when (match-row bindings value-term [v])
+                        (when (pattern/match bindings value-term [v])
                           (let [e (when entity?
                                     (or entity @built (vreset! built (make-ref (or key (read-key row))))))]
-                            (when-let [matched (match-row bindings terms [e attribute v])]
+                            (when-let [matched (pattern/match bindings terms [e attribute v])]
                               [(mapv matched (map :variable columns)) binding-id])))))
                 (or candidates scan)))))))
 

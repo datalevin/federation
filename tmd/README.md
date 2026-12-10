@@ -60,7 +60,9 @@ same key and type. A composite key is returned as a tuple in declaration order.
   For `:instant`, a `java.time.Instant` must have exact millisecond precision.
   Use `:data` for supported structured attribute values.
 - `source` validates the keys and keeps a key-to-row index for entity and
-  identity lookups. A single `:long` key uses a primitive map. Query limits
+  identity lookups. A single `:long` key uses a primitive map; other keys are
+  indexed by their values, without building an entity reference per row
+  (about 0.1 µs per row for a `:long` key, 0.2 µs for a string key). Query limits
   charge the index to each query. Cursors read the original dataset columns in
   batches and check attribute types as they read. Query
   batches own their values, including copies of mutable values like byte arrays.

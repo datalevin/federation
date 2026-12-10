@@ -66,9 +66,13 @@ the mapped columns and primary key again when a query opens the source.
   An ordinary `INTEGER PRIMARY KEY` rowid alias qualifies. So do suitable
   `STRICT` or `WITHOUT ROWID` tables and primary keys with explicit `NOT NULL`.
   Composite keys are returned as tuples in declaration order. [SQLite primary keys](https://www.sqlite.org/lang_createtable.html#the_primary_key)
-- Ordinary dynamically typed keys require a storage-class check at query start.
-  A `STRICT` table or a rowid alias supplies the needed guarantee in the schema.
-  Parameterized lookups preserve Datalevin equality even for columns with a
+- Ordinary tables do not enforce a key's storage class. A query fails when it
+  reads a key or value of the wrong class; a lookup never selects one, so it
+  can succeed on a table that also holds such rows. A `STRICT` table or a rowid
+  alias rules them out in the schema.
+- Key lookups and known attribute values (constants or bound inputs of type
+  INTEGER, TEXT, BLOB, or REAL) are filtered in SQL, so an index on the column
+  helps. Results still follow Datalevin equality even for columns with a
   SQLite collation such as `NOCASE`.
 - Save mappings with the provider keyword `:sqlite`. Runtime profiles supply
   the path separately. Accept a fresh mapping after changing the mapped
