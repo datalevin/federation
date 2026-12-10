@@ -2,7 +2,8 @@
 
 Use the `tech.ml.dataset` adapter to query an application-owned dataset with
 `d/q` and join its columns with native Datalevin facts or another source.
-The adapter scans the mapped columns in bounded batches.
+The adapter scans the mapped columns in bounded batches and looks up rows by
+key through an index built when the source is created.
 
 ## Try it from the checkout
 
@@ -54,11 +55,14 @@ same key and type. A composite key is returned as a tuple in declaration order.
   have a value in every key column. A missing or `nil` attribute cell produces
   no fact. [Dataset columns and missing values](https://techascent.github.io/tech.ml.dataset/columns-readers-and-datatypes.html)
 - Declare logical types such as `:long`, `:double`, `:string`, `:boolean`,
-  `:uuid`, and `:bytes`. Signed fixed-width integers can be used as `:long`.
+  `:uuid`, and `:bytes`. Signed fixed-width integers can be used as `:long`;
+  a `:uint64` column is rejected because it can exceed the `:long` range.
   For `:instant`, a `java.time.Instant` must have exact millisecond precision.
   Use `:data` for supported structured attribute values.
-- `source` validates the keys with a temporary set. Cursors read the original
-  dataset columns in batches and check attribute types as they read. Query
+- `source` validates the keys and keeps a key-to-row index for entity and
+  identity lookups. A single `:long` key uses a primitive map. Query limits
+  charge the index to each query. Cursors read the original dataset columns in
+  batches and check attribute types as they read. Query
   batches own their values, including copies of mutable values like byte arrays.
 - Keep the dataset's backing data and missing-value masks stable and open while
   the source is in use. The application owns the dataset storage. Query limits

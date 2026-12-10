@@ -141,3 +141,19 @@
         explain (d/explain {:run? true} query source)]
     (is (= 1 (:result-rows explain)))
     (is (= 12000 (get-in explain [:cursors 0 :metrics :read-rows])))))
+
+(deftest batches-composite-dependent-lookups
+  (sql! "CREATE TABLE cells (r INTEGER, c VARCHAR, v INTEGER, PRIMARY KEY (r, c))"
+        "INSERT INTO cells SELECT i // 2, CASE WHEN i % 2 = 0 THEN 'even' ELSE 'odd' END, i FROM range(2000) g(i)")
+  (let [source (duckdb/source (accept ["main" "cells"] :test/cells :cell/key {:cell/v "v"}) *profile*)
+        conn (d/create-conn nil {:want/key {:db/valueType :db.type/tuple
+                                            :db/tupleTypes [:db.type/long :db.type/string]}}
+                            {:kv-opts {:inmemory? true}})
+        q '[:find ?v :in $ $s :where [?w :want/key ?key] [$s ?e :cell/key ?key] [$s ?e :cell/v ?v]]]
+    (try
+      (d/transact! conn (vec (concat (for [r (range 700)] {:want/key [r "odd"]})
+                                     [{:want/key [5000 "odd"]} {:want/key [3 "none"]}])))
+      (is (= (set (for [r (range 700)] [(inc (* 2 r))])) (d/q q @conn source)))
+      (let [cursors (:cursors (d/explain {:run? true} q @conn source))]
+        (is (< (reduce + (map #(get-in % [:metrics :external-requests]) cursors)) 64)))
+      (finally (d/close conn)))))

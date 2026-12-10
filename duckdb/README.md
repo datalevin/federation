@@ -67,7 +67,7 @@ with a native database, include both in `:in` and bind a common business key.
   the provider keyword `:duckdb`. [Persisted definitions](../README.md#persisted-definitions)
 - SQL handles column projection, non-null filtering, and primary-key equality.
   Datalevin evaluates joins and other query clauses. A dependent lookup issues
-  one prepared query per key. `d/explain` reports the selected access and actual
+  one prepared query for up to 256 keys. `d/explain` reports the selected access and actual
   cursor work with `{:run? true}`.
 - `:max-row-bytes` defaults to 16 KiB and bounds each selected `VARCHAR` value
   before JDBC decodes it. Use `:query-source :limits` for the Datalevin batch,

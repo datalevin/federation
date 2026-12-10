@@ -152,3 +152,44 @@
     (is (= #{["updated"] ["Grace"]}
            (d/q '[:find ?title :in $s :where [$s _ :order/title ?title]]
                 (sqlite/source (orders) *profile*))))))
+
+(deftest batches-dependent-lookups-within-the-request-budget
+  (sql! "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)"
+        "WITH RECURSIVE g(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM g WHERE i < 1999)
+         INSERT INTO items SELECT i, 'item' || i FROM g")
+  (let [source (sqlite/source (accept "items" :test/items :item/id {:item/label "label"}) *profile*)
+        conn (d/create-conn nil {:pick/id {:db/valueType :db.type/long}} {:kv-opts {:inmemory? true}})
+        q '[:find ?label :in $ $s :where
+            [?p :pick/id ?id] [$s ?e :item/id ?id] [$s ?e :item/label ?label]]]
+    (try
+      ;; 1500 native keys need far fewer than the default 1024 requests.
+      (d/transact! conn (mapv #(hash-map :pick/id (* 2 %)) (range 1500)))
+      (is (= (set (for [i (range 0 2000 2)] [(str "item" i)])) (d/q q @conn source)))
+      (let [cursors (:cursors (d/explain {:run? true} q @conn source))]
+        (is (< (reduce + (map #(get-in % [:metrics :external-requests]) cursors)) 64)))
+      (finally (d/close conn)))))
+
+(deftest batched-lookups-route-rows-by-exact-key
+  (sql! "CREATE TABLE tenants (tenant TEXT COLLATE NOCASE, n INTEGER, title TEXT,
+         PRIMARY KEY (tenant, n)) STRICT"
+        "INSERT INTO tenants VALUES ('a', 1, 'first'), ('b', 1, 'second')"
+        "CREATE TABLE tags (tag TEXT COLLATE NOCASE PRIMARY KEY NOT NULL, title TEXT) STRICT"
+        "INSERT INTO tags VALUES ('x', 'lower')")
+  (let [tenants (sqlite/source (accept "tenants" :test/tenants :tenant/key {:tenant/title "title"}) *profile*)
+        tags (sqlite/source (accept "tags" :test/tags :tag/id {:tag/title "title"}) *profile*)
+        conn (d/create-conn nil {:want/key {:db/valueType :db.type/tuple
+                                            :db/tupleTypes [:db.type/string :db.type/long]}
+                                 :want/tag {:db/valueType :db.type/string}}
+                            {:kv-opts {:inmemory? true}})]
+    (try
+      (d/transact! conn [{:want/key ["a" 1] :want/tag "x"} {:want/key ["A" 1] :want/tag "X"}
+                         {:want/key ["b" 1] :want/tag "y"}])
+      (is (= #{[["a" 1] "first"] [["b" 1] "second"]}
+             (d/q '[:find ?key ?title :in $ $s :where
+                    [?w :want/key ?key] [$s ?e :tenant/key ?key] [$s ?e :tenant/title ?title]]
+                  @conn tenants)))
+      (is (= #{["x" "lower"]}
+             (d/q '[:find ?tag ?title :in $ $s :where
+                    [?w :want/tag ?tag] [$s ?e :tag/id ?tag] [$s ?e :tag/title ?title]]
+                  @conn tags)))
+      (finally (d/close conn)))))

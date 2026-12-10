@@ -161,3 +161,40 @@
     (is (= n (get-in explain [:cursors 0 :metrics :read-rows])))
     (is (= :query-source/limit
            (first (error-kind #(d/q (assoc-in q [:query-source :limits :retained-bytes] 4096) provider)))))))
+
+(deftest key-lookups-read-only-the-indexed-rows
+  (let [n 5000
+        provider (source (ds/->dataset {:id (long-array (range n)) :name (mapv #(str "p" %) (range n))})
+                         (assoc definition :attributes {:person/name {:column :name :type :string}}))
+        lookup '[:find ?name :in $s ?id :where [$s ?e :person/id ?id] [$s ?e :person/name ?name]]
+        conn (d/create-conn nil {:pick/id {:db/valueType :db.type/long}} {:kv-opts {:inmemory? true}})]
+    (try
+      (is (= #{["p42"]} (d/q lookup provider 42)))
+      (is (empty? (d/q lookup provider n)))
+      (is (every? #(<= (get-in % [:metrics :read-rows]) 1) (:cursors (d/explain {:run? true} lookup provider 42))))
+      (d/transact! conn (mapv #(hash-map :pick/id (* 7 %)) (range 1000)))
+      (let [q '[:find ?name :in $ $s :where [?p :pick/id ?id] [$s ?e :person/id ?id] [$s ?e :person/name ?name]]
+            explain (d/explain {:run? true} q @conn provider)]
+        (is (= (set (for [i (range 0 n 7)] [(str "p" i)])) (d/q q @conn provider)))
+        (is (< (reduce + (map #(get-in % [:metrics :read-rows]) (:cursors explain))) (* 2 1000))))
+      (finally (d/close conn)))))
+
+(deftest composite-and-bytes-key-lookups
+  (let [declaration (assoc definition :key [{:column :tenant :type :string} {:column :id :type :long}]
+                           :attributes {:person/name {:column :name :type :string}})
+        provider (source (ds/->dataset {:tenant ["a" "b" "a"] :id [1 1 2] :name ["Ada" "Grace" "Edsger"]})
+                         declaration)
+        q '[:find ?name :in $s ?key :where [$s ?e :person/id ?key] [$s ?e :person/name ?name]]
+        payloads (source (ds/new-dataset [(ds/new-column :id (object-array [(byte-array [1 2]) (byte-array [3])]))
+                                          (ds/new-column :name ["first" "second"])])
+                         (assoc definition :key [{:column :id :type :bytes}]
+                                :attributes {:person/name {:column :name :type :string}}))]
+    (is (= #{["Edsger"]} (d/q q provider ["a" 2])))
+    (is (empty? (d/q q provider ["b" 2])))
+    (is (= #{["second"]} (d/q q payloads (byte-array [3]))))
+    (is (empty? (d/q q payloads (byte-array [1]))))))
+
+(deftest rejects-unsigned-64-bit-longs
+  (is (= [:query-source/invalid :acquisition]
+         (error-kind #(source (ds/->dataset {:id [1] :score (dtype/make-container :uint64 (long-array [-1]))})
+                              (assoc definition :attributes {:person/score {:column :score :type :long}}))))))

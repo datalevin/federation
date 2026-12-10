@@ -80,7 +80,7 @@ The adapter streams results in bounded batches. `:max-row-bytes` defaults to
 16 KiB and bounds each selected TEXT or BLOB value before JDBC transfers it.
 Use `:query-source :limits` for Datalevin's batch, retained-memory, and request
 budgets. The request budget covers opening the connection and issuing SQLite
-statements. A dependent lookup issues one statement per key. Use
+statements. A dependent lookup issues one statement for up to 256 keys. Use
 `d/explain` with `{:run? true}` to inspect execution work.
 
 Run the SQLite integration tests against temporary database files.

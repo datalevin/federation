@@ -11,7 +11,7 @@
   (:import [java.lang AutoCloseable]
            [java.sql ResultSet]
            [java.util UUID]
-           [datalevin.utl QueryKey]))
+           [datalevin.utl QueryKey QueryKey$KeyMap]))
 
 (set! *warn-on-reflection* true)
 
@@ -22,7 +22,7 @@
   (with-open [connection (jdbc/connect! engine (jdbc/profile! engine profile))]
     ((:catalog! engine) {:connection connection :active (atom nil)} table nil)))
 
-(def ^:private constraints {:max-binding-rows 1 :max-binding-bytes 262144 :max-request-binding-rows 1})
+(def ^:private constraints {:max-binding-rows 256 :max-binding-bytes 262144 :max-request-binding-rows 256})
 (def ^:private requests {:max-concurrent-requests 1 :rate-limit nil})
 (def ^:private context-keys [:control :query-id :spi-version :features :authorization :consistency :limits])
 (def ^:private route-keys [:region-id :source-symbol :scope-id])
@@ -93,63 +93,125 @@
                          bound)
                        (assoc bound x v))))) bindings (map vector terms fact)))
 
-(defn- query-spec [engine {:keys [accepted]} {:keys [attribute kind key-value requires]} input maximum]
+(defn- key-condition [primary-key n]
+  (let [one (str/join " AND " (map #(str (jdbc/identifier %) " = ?") primary-key))]
+    (cond
+      (= 1 n) one
+      (= 1 (count primary-key))
+      (str (jdbc/identifier (first primary-key)) " IN (" (str/join ", " (repeat n "?")) ")")
+      :else (str "(" (str/join " OR " (repeat n (str "(" one ")"))) ")"))))
+
+(defn- query-spec [engine {:keys [accepted]} {:keys [attribute clause]} keys maximum]
   (let [{:keys [table primary-key columns]} (:requirements accepted)
         attr-column (get-in accepted [:attributes attribute :extraction :expression 1])
-        fields (cond-> primary-key attr-column (conj attr-column))
+        ;; A scan of `[_ attr ?v]` needs neither key columns nor entity refs.
+        key? (or (nil? attr-column) (not= :ignore (ffirst (:terms clause))))
+        fields (cond-> (if key? primary-key []) attr-column (conj attr-column))
         types (mapv #((:logical-type engine) (get-in columns [% :sql-type])) fields)
-        supplied (if (seq requires) (first (:values input)) key-value)
-        key (case kind
-              :entity-lookup (ref/key-tuple supplied)
-              :value-lookup (if (= (count primary-key) 1) [supplied] supplied)
-              nil)
-        conditions (cond-> (if key (mapv #(str (jdbc/identifier %) " = ?") primary-key) [])
+        conditions (cond-> (if (seq keys) [(key-condition primary-key (count keys))] [])
                      attr-column (conj (str (jdbc/identifier attr-column) " IS NOT NULL")))
         sql (str "SELECT " (str/join ", " (map #((:projection engine) %1 %2 maximum) fields types))
                  " FROM " (jdbc/relation table)
                  (when (seq conditions) (str " WHERE " (str/join " AND " conditions))))]
-    {:sql sql :parameters key :types types :key-count (count primary-key) :identity? (nil? attr-column)
-     :catalog (select-keys (:requirements accepted) (:catalog-keys engine))}))
+    {:sql sql :parameters (into [] cat keys) :types types :key-count (if key? (count primary-key) 0)
+     :identity? (nil? attr-column) :catalog (select-keys (:requirements accepted) (:catalog-keys engine))}))
+
+(defn- lookup-key
+  "The primary-key tuple a lookup value denotes."
+  [kind key-count supplied]
+  (case kind
+    :entity-lookup (ref/key-tuple supplied)
+    :value-lookup (if (= 1 key-count) [supplied] supplied)))
+
+(defn- routes
+  "Candidate bindings for fetched rows. Lookups index candidates by their exact
+  key tuple, so a row returned through a collation or an IN list only reaches
+  the bindings that denote its key. match-row still decides each fact."
+  [{:keys [kind requires key-value] :as plan} key-count inputs]
+  (let [candidate (fn [binding-id bindings supplied]
+                    {:binding-id binding-id :bindings bindings
+                     ;; An entity lookup returns the supplied reference itself.
+                     :entity (when (= :entity-lookup kind) supplied)})]
+    (cond
+      (seq requires)
+      (let [variables (mapv :variable requires)
+            index (QueryKey$KeyMap. (count inputs))
+            keys (mapv (fn [{:keys [binding-id values]}]
+                         (let [supplied (first values)
+                               key (lookup-key kind key-count supplied)
+                               bindings (into (:bindings plan) (map vector variables values))]
+                           (.put index key (conj (or (.get index key) []) (candidate binding-id bindings supplied)))
+                           key)) inputs)]
+        {:keys keys :index index})
+
+      (= :attribute-enumeration kind)
+      {:scan [(candidate nil (:bindings plan) nil)]}
+
+      :else
+      (let [key (lookup-key kind key-count key-value)
+            index (doto (QueryKey$KeyMap. 1) (.put key [(candidate nil (:bindings plan) key-value)]))]
+        {:keys [key] :index index}))))
 
 (defn- active! [context state]
   (jdbc/check! context)
   (when (:closed? @state) (fail! :query-source/invalid :execution)))
 
-(defn- next-row! [{:keys [context opened state spec plan bindings metrics make-ref]}]
-  (let [{:keys [types key-count identity? catalog]} spec
+(defn- row-entries
+  "Match one fetched row against its candidate bindings: [[row binding-id] ...]."
+  [{:keys [plan spec routes make-ref]} values]
+  (let [{:keys [key-count identity?]} spec
+        {:keys [attribute clause columns]} plan
+        terms (:terms clause)
+        value-term [(nth terms 2)]
+        key (when (pos? (long key-count)) (subvec values 0 key-count))
+        v (if identity? (if (= 1 key-count) (first key) key) (peek values))
+        candidates (if-let [^QueryKey$KeyMap index (:index routes)] (.get index key) (:scan routes))
+        entity? (not= :ignore (ffirst terms))
+        built (volatile! nil)]
+    (into []
+          (keep (fn [{:keys [binding-id bindings entity]}]
+                  ;; Test the value before paying for an entity reference.
+                  (when (match-row bindings value-term [v])
+                    (let [e (when entity?
+                              (or entity @built (vreset! built (make-ref key))))]
+                      (when-let [matched (match-row bindings terms [e attribute v])]
+                        [(mapv #(get matched (:variable %)) columns) binding-id])))))
+          candidates)))
+
+(defn- next-entry! [{:keys [context opened state spec metrics] :as cursor}]
+  (let [{:keys [types catalog]} spec
         scalar (get-in context [:engine :scalar])
-        ^ResultSet result (:result opened)
-        {:keys [attribute clause columns]} plan]
+        n (count types)
+        ^ResultSet result (:result opened)]
     (loop []
       (active! context state)
-      (let [{:keys [pending exhausted?]} @state]
+      (let [{:keys [queue exhausted?]} @state]
         (cond
-          pending pending
+          (seq queue) (peek queue)
           exhausted? nil
           (.next result)
-          (let [values (mapv #(scalar result %1 %2 catalog) (iterate inc 1) types)
-                key (subvec values 0 key-count)
-                v (if identity? (if (= 1 key-count) (first key) key) (peek values))
-                fact [(make-ref key) attribute v]
-                matched (match-row bindings (:terms clause) fact)]
+          (let [values (loop [i 0 values (transient [])]
+                         (if (= i n)
+                           (persistent! values)
+                           (recur (inc i) (conj! values (scalar result (inc i) (nth types i) catalog)))))
+                entries (row-entries cursor values)]
             (swap! metrics update :read-rows inc)
-            (if matched
-              (let [row (mapv #(get matched (:variable %)) columns)]
-                (swap! state assoc :pending row)
-                row)
-              (recur)))
+            (when (seq entries)
+              (swap! state assoc :queue (into clojure.lang.PersistentQueue/EMPTY entries)))
+            (recur))
           :else (do (swap! state assoc :exhausted? true) nil))))))
 
 (def ^:private empty-vector-bytes (value/value-charge []))
 
-(defn- fetch! [{:keys [context plan state metrics binding-id] :as cursor} max-rows max-bytes]
+(defn- fetch! [{:keys [context plan state metrics dependent?] :as cursor} max-rows max-bytes]
   (let [columns (:columns plan)
-        charge #(if (some? binding-id)
-                  (spi/batch-charge-bytes columns % (vec (repeat (count %) binding-id)))
-                  (spi/batch-charge-bytes columns %))
-        first-row (next-row! cursor)
-        first-bytes (long (if first-row (charge [first-row]) (charge [])))
-        window (if first-row (max first-bytes (min (long max-bytes) 65536)) first-bytes)
+        first-entry (next-entry! cursor)
+        charge (fn [rows ids] (if dependent? (spi/batch-charge-bytes columns rows ids)
+                                  (spi/batch-charge-bytes columns rows)))
+        first-bytes (long (if first-entry
+                            (charge [(first first-entry)] [(second first-entry)])
+                            (charge [] [])))
+        window (if first-entry (max first-bytes (min (long max-bytes) 65536)) first-bytes)
         _ (when (> first-bytes (long max-bytes))
             (throw (ex-info "SQL batch exceeds its byte budget"
                             {:error :query-source/limit :phase :batch :category :batch-bytes
@@ -157,31 +219,32 @@
         reservation (when (pos? first-bytes)
                       (spi/reserve! (:control context) {:retained-bytes window :in-flight-batches 1}))]
     (try
-      (let [[rows bytes]
-            (if first-row
-              (loop [rows [] bytes 0]
+      (let [[rows ids bytes]
+            (if first-entry
+              (loop [rows [] ids [] bytes 0]
                 (if (= (count rows) max-rows)
-                  [rows bytes]
-                  (if-let [row (next-row! cursor)]
+                  [rows ids bytes]
+                  (if-let [[row binding-id] (next-entry! cursor)]
                     (let [candidate (if (empty? rows) first-bytes
                                         (+ bytes (- (value/value-charge [row]) empty-vector-bytes)
-                                           (if (some? binding-id)
+                                           (if dependent?
                                              (- (value/value-charge [binding-id]) empty-vector-bytes) 0)))]
                       (if (> candidate window)
-                        [rows bytes]
-                        (do (swap! state assoc :pending nil)
-                            (recur (conj rows row) (long candidate)))))
-                    [rows bytes])))
-              [[] first-bytes])]
+                        [rows ids bytes]
+                        (do (swap! state update :queue pop)
+                            (recur (conj rows row) (conj ids binding-id) (long candidate)))))
+                    [rows ids bytes])))
+              [[] [] first-bytes])
+            {:keys [exhausted? queue]} @state]
         (active! context state)
         (swap! metrics #(-> % (update :batches inc) (update :rows + (count rows))
                             (update :charged-bytes + bytes)))
         (cond-> {:columns columns :rows rows :row-count (count rows) :byte-count bytes
-                 :reservation reservation :exhausted? (boolean (:exhausted? @state))}
-          (some? binding-id) (assoc :binding-ids (vec (repeat (count rows) binding-id)))))
+                 :reservation reservation :exhausted? (boolean (and exhausted? (empty? queue)))}
+          dependent? (assoc :binding-ids ids)))
       (catch Throwable e (when reservation (spi/release! reservation)) (throw e)))))
 
-(defrecord Cursor [context opened plan spec bindings binding-id state metrics make-ref reservation on-close]
+(defrecord Cursor [context opened plan spec routes dependent? state metrics make-ref reservation on-close]
   spi/IQuerySourceCursor
   (-next-batch! [this {:keys [control max-rows max-bytes]}]
     (ensure! (and (identical? (:control context) control) (pos-int? max-rows) (pos-int? max-bytes)) :fetch)
@@ -211,23 +274,27 @@
                   (= (select-keys open context-keys) (select-keys request context-keys))
                   (nil? (:cursor @state))) :open)
     (if (seq requires)
-      (do (ensure! (and (vector? inputs) (= 1 (count inputs))) :open)
+      (do (ensure! (and (vector? inputs) (<= 1 (count inputs) (:max-binding-rows constraints))
+                        (every? (fn [{:keys [binding-id values]}]
+                                  (and (int? binding-id) (vector? values) (= (count requires) (count values))))
+                                inputs)) :open)
           (when (> (spi/binding-charge-bytes requires inputs)
                    (min (:max-binding-bytes constraints) (get-in request [:limits :binding-bytes])))
             (fail! :query-source/limit :open)))
       (ensure! (not (contains? open :bindings)) :open))
-    (let [input (first inputs)
-          maximum (get-in context [:profile :max-row-bytes])
-          spec (query-spec (:engine context) view plan input maximum)
-          token (spi/reserve! control {:retained-bytes (+ 4096 (* 8 maximum (count (:types spec)))
-                                                         (* 2 (value/value-charge [plan inputs spec])))})]
+    (let [maximum (get-in context [:profile :max-row-bytes])
+          key-count (count (get-in view [:accepted :requirements :primary-key]))
+          token (spi/reserve! control {:retained-bytes (+ 4096 (* 8 maximum (inc key-count))
+                                                         (* 256 (count inputs))
+                                                         (* 3 (value/value-charge [plan inputs])))})]
       (try
-        (let [bindings (into (:bindings plan) (map vector (map :variable requires) (:values input)))
+        (let [routes (routes plan key-count inputs)
+              spec (query-spec (:engine context) view plan (:keys routes) maximum)
               metrics (atom {:batches 0 :rows 0 :charged-bytes 0 :read-rows 0 :read-bytes nil
                              :external-requests 1 :elapsed-ns 0})
               opened (jdbc/execute! context :open (:sql spec) (:parameters spec))]
           (try
-            (let [cursor (->Cursor context opened plan spec bindings (:binding-id input) (atom {}) metrics
+            (let [cursor (->Cursor context opened plan spec routes (boolean (seq requires)) (atom {}) metrics
                                    (:make-ref view) token #(swap! state dissoc :cursor))]
               (swap! state assoc :cursor cursor)
               cursor)

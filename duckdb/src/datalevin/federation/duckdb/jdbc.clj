@@ -34,7 +34,9 @@
                WHERE database_name = current_database() AND schema_name = ? AND table_name = ?
                  AND constraint_type = 'PRIMARY KEY'"
               table (fn [^ResultSet rs] (.getString rs 1)))]
-    {:table table :columns (into {} columns) :primary-key key}))
+    ;; A table always has columns; none means no such table.
+    (when (seq columns)
+      {:table table :columns (into {} columns) :primary-key key})))
 
 (defn- logical-type [sql-type]
   (when (string? sql-type)
