@@ -3,14 +3,18 @@
             [clojure.test :refer [deftest is use-fixtures]]
             [datalevin.core :as d]
             [datalevin.federation.duckdb :as duckdb]
+            [datalevin.federation.duckdb.jdbc :as transport]
+            [datalevin.federation.sql.jdbc :as jdbc]
             [datalevin.federation.entity-ref :as ref]
             [datalevin.util :as u])
-  (:import [java.sql DriverManager]))
+  (:import [java.sql DriverManager SQLException]))
 
 (def ^:dynamic *profile* nil)
 (def ^:dynamic *source-id* nil)
 
 (defn- sql! [& statements]
+  ;; A writer needs the shared read-only instance to be closed first.
+  (duckdb/release! *profile*)
   (with-open [conn (DriverManager/getConnection (str "jdbc:duckdb:" (:path *profile*)))
               statement (.createStatement conn)]
     (doseq [sql statements] (.execute statement ^String sql))))
@@ -28,7 +32,7 @@
                 "CREATE TABLE teams (id BIGINT PRIMARY KEY, name VARCHAR)"
                 "INSERT INTO teams VALUES (7, 'Research'), (8, 'Operations')")
           (f)
-          (finally (u/delete-files dir)))))))
+          (finally (duckdb/release! *profile*) (u/delete-files dir)))))))
 
 (defn- accept [table name id attributes]
   (duckdb/accept-mapping (duckdb/discover *profile* table)
@@ -157,3 +161,30 @@
       (let [cursors (:cursors (d/explain {:run? true} q @conn source))]
         (is (< (reduce + (map #(get-in % [:metrics :external-requests]) cursors)) 64)))
       (finally (d/close conn)))))
+
+(deftest reuses-one-read-only-instance-per-file
+  (let [path (.getAbsolutePath (io/file (:path *profile*)))
+        accepted (orders)
+        q '[:find ?name :in $s :where [$s _ :order/title ?name]]
+        writer #(with-open [conn (DriverManager/getConnection (str "jdbc:duckdb:" path))
+                            statement (.createStatement conn)]
+                  (.execute statement "UPDATE orders SET title = 'written' WHERE id = 1"))]
+    (is (= #{["Ada"] ["Grace"]} (d/q q (duckdb/source accepted *profile*))))
+    (is (= 0 (transport/cached-sessions path)))
+    (is (= #{["Ada"] ["Grace"]} (d/q q (duckdb/source accepted *profile*))))
+    ;; The cached instance's shared lock keeps writers out until release.
+    (is (thrown? SQLException (writer)))
+    (duckdb/release! *profile*)
+    (is (nil? (transport/cached-sessions path)))
+    (writer)
+    (is (= #{["written"] ["Grace"]} (d/q q (duckdb/source accepted *profile*))))
+    (duckdb/release! *profile*)
+    (is (= #{["written"] ["Grace"]} (d/q q (duckdb/source accepted (assoc *profile* :idle-ms 0)))))
+    (is (nil? (transport/cached-sessions path)))
+    (let [profile (jdbc/profile! transport/engine *profile*)
+          connection (jdbc/connect! transport/engine profile)]
+      (duckdb/release! *profile*)
+      (is (= 1 (transport/cached-sessions path)))
+      (jdbc/disconnect! transport/engine profile connection)
+      (is (nil? (transport/cached-sessions path))))
+    (is (= :query-source/invalid (category #(duckdb/source accepted (assoc *profile* :idle-ms -1)))))))

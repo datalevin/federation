@@ -18,6 +18,14 @@
 
 (defn source
   "Reopen an accepted mapping without I/O. The profile supplies :path and
-  :compute-context-id, with optional :max-row-bytes for bounded VARCHAR reads."
+  :compute-context-id, with optional :max-row-bytes for bounded VARCHAR reads
+  and :idle-ms, how long the shared read-only instance stays open after its
+  last query (default 5000, 0 closes it at once)."
   [accepted profile]
   (sql/source jdbc/engine accepted profile))
+
+(defn release!
+  "Close the shared read-only instance for the profile's file, so a writer can
+  open it. An instance still in use closes when its last query ends."
+  [profile]
+  (jdbc/release! (:path (sql.jdbc/profile! jdbc/engine profile))))

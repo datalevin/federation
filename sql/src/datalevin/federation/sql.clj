@@ -19,8 +19,11 @@
   "Read column metadata and the primary key from [schema table] in a local file."
   [engine profile table]
   (jdbc/table! table)
-  (with-open [connection (jdbc/connect! engine (jdbc/profile! engine profile))]
-    ((:catalog! engine) {:connection connection :active (atom nil)} table nil)))
+  (let [profile (jdbc/profile! engine profile)
+        connection (jdbc/connect! engine profile)]
+    (try
+      ((:catalog! engine) {:connection connection :active (atom nil)} table nil)
+      (finally (jdbc/disconnect! engine profile connection)))))
 
 (def ^:private constraints {:max-binding-rows 256 :max-binding-bytes 262144 :max-request-binding-rows 256})
 (def ^:private requests {:max-concurrent-requests 1 :rate-limit nil})
@@ -38,7 +41,9 @@
 (defn- descriptor [engine compiled profile]
   (assoc (mapping/compiled-source-info compiled (:compute-context-id profile))
          ::accepted (:accepted compiled)
-         ::profile (fp/accepted-fingerprint :definition [(:provider engine) profile])))
+         ;; Engine profile keys tune connection reuse, not what a query reads.
+         ::profile (fp/accepted-fingerprint :definition [(:provider engine)
+                                                         (apply dissoc profile (keys (:profile-defaults engine)))])))
 
 (defn- pattern-columns [descriptor clause]
   (let [attribute (second (nth (:terms clause) 1))
@@ -203,7 +208,13 @@
 
 (def ^:private empty-vector-bytes (value/value-charge []))
 
-(defn- fetch! [{:keys [context plan state metrics dependent?] :as cursor} max-rows max-bytes]
+(defn- window-cap
+  "Bytes a batch may reserve: a sixteenth of the query's retained-memory
+  budget, so in-flight batches leave room for query state, but at least 64 KiB."
+  ^long [request]
+  (max 65536 (quot (long (get-in request [:limits :retained-bytes] 0)) 16)))
+
+(defn- fetch! [{:keys [context plan state metrics dependent? window] :as cursor} max-rows max-bytes]
   (let [columns (:columns plan)
         first-entry (next-entry! cursor)
         charge (fn [rows ids] (if dependent? (spi/batch-charge-bytes columns rows ids)
@@ -211,7 +222,7 @@
         first-bytes (long (if first-entry
                             (charge [(first first-entry)] [(second first-entry)])
                             (charge [] [])))
-        window (if first-entry (max first-bytes (min (long max-bytes) 65536)) first-bytes)
+        window (if first-entry (max first-bytes (min (long max-bytes) (long window))) first-bytes)
         _ (when (> first-bytes (long max-bytes))
             (throw (ex-info "SQL batch exceeds its byte budget"
                             {:error :query-source/limit :phase :batch :category :batch-bytes
@@ -244,7 +255,7 @@
           dependent? (assoc :binding-ids ids)))
       (catch Throwable e (when reservation (spi/release! reservation)) (throw e)))))
 
-(defrecord Cursor [context opened plan spec routes dependent? state metrics make-ref reservation on-close]
+(defrecord Cursor [context opened plan spec routes dependent? window state metrics make-ref reservation on-close]
   spi/IQuerySourceCursor
   (-next-batch! [this {:keys [control max-rows max-bytes]}]
     (ensure! (and (identical? (:control context) control) (pos-int? max-rows) (pos-int? max-bytes)) :fetch)
@@ -294,7 +305,7 @@
                              :external-requests 1 :elapsed-ns 0})
               opened (jdbc/execute! context :open (:sql spec) (:parameters spec))]
           (try
-            (let [cursor (->Cursor context opened plan spec routes (boolean (seq requires)) (atom {}) metrics
+            (let [cursor (->Cursor context opened plan spec routes (boolean (seq requires)) (window-cap request) (atom {}) metrics
                                    (:make-ref view) token #(swap! state dissoc :cursor))]
               (swap! state assoc :cursor cursor)
               cursor)
@@ -311,7 +322,7 @@
       (when-not (:closed? before)
         (when-let [cursor (:cursor before)] (spi/-close-cursor! cursor))
         (spi/unregister-cancel! registration)
-        (jdbc/close! (:connection context))
+        (jdbc/disconnect! (:engine context) (:profile context) (:connection context))
         (jdbc/close! (:limiter context))
         (run! spi/release! @reservations)))
     nil))
@@ -364,7 +375,7 @@
       (catch Throwable e
         (let [{:keys [limiter connection registration]} @opened]
           (when registration (spi/unregister-cancel! registration))
-          (jdbc/close! connection)
+          (jdbc/disconnect! engine profile connection)
           (jdbc/close! limiter)
           (spi/release! token))
         (throw e)))))

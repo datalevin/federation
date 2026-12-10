@@ -4,16 +4,90 @@
             [datalevin.federation.sql.jdbc :as jdbc])
   (:import [java.sql ResultSet]
            [java.util Properties UUID]
-           [org.duckdb DuckDBDriver]))
+           [java.util.concurrent ScheduledFuture ScheduledThreadPoolExecutor ThreadFactory TimeUnit]
+           [org.duckdb DuckDBConnection DuckDBDriver]))
 
 (set! *warn-on-reflection* true)
 
-(defn- connect! [{:keys [path]}]
+(defn- open-instance ^DuckDBConnection [path]
   (let [properties (doto (Properties.)
                      (.setProperty "duckdb.read_only" "true")
                      (.setProperty "jdbc_stream_results" "true")
                      (.setProperty "enable_external_access" "false"))]
     (.connect (DuckDBDriver.) (str "jdbc:duckdb:" path) properties)))
+
+;; Opening a database file costs milliseconds of catalog loading and discards
+;; DuckDB's buffer cache, so sessions duplicate connections from one read-only
+;; instance per file. The instance holds a shared file lock: no writer can
+;; change the file while it is open, so a cached instance never reads stale
+;; data, and writers wait until it is released.
+(defonce ^:private instances (atom {}))
+(def ^:private instance-lock (Object.))
+
+(defonce ^:private scheduler
+  (delay (doto (ScheduledThreadPoolExecutor.
+                 1 (reify ThreadFactory
+                     (newThread [_ task]
+                       (doto (Thread. ^Runnable task "datalevin-federation-duckdb-idle") (.setDaemon true)))))
+           (.setRemoveOnCancelPolicy true))))
+
+(defn- close-instance! [path]
+  ;; Callers hold instance-lock.
+  (when-let [{:keys [root ^ScheduledFuture timer]} (get @instances path)]
+    (when timer (.cancel timer false))
+    (swap! instances dissoc path)
+    (jdbc/close! root)))
+
+(defn- connect! [{:keys [path]}]
+  (locking instance-lock
+    (let [{:keys [^DuckDBConnection root sessions ^ScheduledFuture timer]
+           :or {sessions 0}} (get @instances path)
+          root (or root (open-instance path))]
+      (when timer (.cancel timer false))
+      (swap! instances update path #(-> % (dissoc :timer) (assoc :root root :sessions sessions)))
+      (try
+        (let [connection (.duplicate root)]
+          (swap! instances assoc-in [path :sessions] (inc (long sessions)))
+          connection)
+        (catch Throwable e
+          (when (zero? (long sessions)) (close-instance! path))
+          (throw e))))))
+
+(defn- idle! [path token]
+  (locking instance-lock
+    (let [{:keys [sessions timer]} (get @instances path)]
+      (when (and (identical? token timer) (zero? (long sessions)))
+        (close-instance! path)))))
+
+(defn- disconnect! [{:keys [path idle-ms]} connection]
+  (jdbc/close! connection)
+  (locking instance-lock
+    (when-let [{:keys [sessions released?]} (get @instances path)]
+      (let [sessions (dec (long sessions))]
+        (cond
+          (pos? sessions) (swap! instances assoc-in [path :sessions] sessions)
+          (or released? (zero? (long idle-ms))) (close-instance! path)
+          :else
+          (let [token (promise)
+                timer (.schedule ^ScheduledThreadPoolExecutor @scheduler
+                                 ^Runnable #(idle! path @token) (long idle-ms) TimeUnit/MILLISECONDS)]
+            (deliver token timer)
+            (swap! instances assoc path (assoc (get @instances path) :sessions 0 :timer timer))))))))
+
+(defn release!
+  "Close the cached instance for path now, or when its last session ends."
+  [path]
+  (locking instance-lock
+    (when-let [{:keys [sessions]} (get @instances path)]
+      (if (pos? (long sessions))
+        (swap! instances assoc-in [path :released?] true)
+        (close-instance! path))))
+  nil)
+
+(defn cached-sessions
+  "Open sessions on the cached instance for path, or nil when none is cached."
+  [path]
+  (:sessions (get @instances path)))
 
 (def ^:private column-sql
   "SELECT column_name, data_type, is_nullable FROM information_schema.columns
@@ -73,4 +147,5 @@
   {:provider :duckdb :domain-tag :duckdb/table :label "DuckDB"
    :key-types #{:long :string :boolean :uuid} :logical-type logical-type
    :valid-path? #(not (str/includes? % ";"))
-   :connect! connect! :catalog! catalog! :projection projection :scalar scalar})
+   :profile-defaults {:idle-ms 5000} :valid-profile? #(nat-int? (:idle-ms %))
+   :connect! connect! :disconnect! disconnect! :catalog! catalog! :projection projection :scalar scalar})

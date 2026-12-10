@@ -70,8 +70,10 @@
                 (every? (fn [[k n]] (and (pos-int? n) (<= n (get codec-limits k)))) limits)))
   limits)
 
-(defn- budget [limits]
-  {:limits (limits! limits) :nodes (volatile! 0) :depth (volatile! 0)})
+(defn- budget
+  ([limits] (budget limits 0 0))
+  ([limits nodes depth]
+   {:limits limits :nodes (volatile! nodes) :depth (volatile! depth)}))
 
 (defn- node! [{:keys [limits nodes] :as state} depth]
   (ensure! (and (<= depth (:max-depth limits))
@@ -168,6 +170,10 @@
     (ensure! (<= (.size bytes) (get-in state [:limits :max-bytes])))
     (.toByteArray bytes)))
 
+(defn- require-key-decode! [state]
+  (when-let [decode? (:decode-key? state)]
+    (vreset! decode? true)))
+
 (defn- encode-node [^DataOutputStream out x state depth]
   (node! state depth)
   (cond
@@ -175,12 +181,17 @@
     (false? x) (.writeByte out 1)
     (true? x) (.writeByte out 2)
     (instance? Long x) (do (.writeByte out 3) (.writeLong out (long x)))
-    (instance? BigInt x) (do (.writeByte out 4) (text! out x state))
-    (instance? BigInteger x) (do (.writeByte out 5) (text! out x state))
+    (instance? BigInt x)
+    (do (require-key-decode! state) (.writeByte out 4) (text! out x state))
+    (instance? BigInteger x)
+    (do (require-key-decode! state) (.writeByte out 5) (text! out x state))
     (instance? Double x) (do (.writeByte out 6) (.writeLong out (Double/doubleToLongBits x)))
     (instance? Float x) (do (.writeByte out 7) (.writeInt out (Float/floatToIntBits x)))
-    (instance? BigDecimal x) (do (.writeByte out 8) (.writeInt out (.scale ^BigDecimal x))
-                               (text! out (.unscaledValue ^BigDecimal x) state))
+    (instance? BigDecimal x)
+    (do (require-key-decode! state)
+        (.writeByte out 8)
+        (.writeInt out (.scale ^BigDecimal x))
+        (text! out (.unscaledValue ^BigDecimal x) state))
     (string? x) (do (.writeByte out 9) (text! out x state))
     (keyword? x) (do (.writeByte out 10) (text! out (or (namespace x) "") state)
                     (text! out (name x) state))
@@ -199,18 +210,24 @@
                             (if (zero? c) (unsigned-compare va vb) c)))
                         (mapv (fn [[k v]] [(immutable-bytes (encode-child k state (inc depth)))
                                            (immutable-bytes (encode-child v state (inc depth)))]) x))]
+      (require-key-decode! state)
       (.writeByte out 17) (.writeInt out (count entries))
       (doseq [[k v] entries]
         (.write out (byte-array-of k)) (.write out (byte-array-of v))))
     (set? x)
     (let [items (sort unsigned-compare (mapv #(immutable-bytes (encode-child % state (inc depth))) x))]
+      (require-key-decode! state)
       (.writeByte out 18) (.writeInt out (count items))
       (doseq [child items] (.write out (byte-array-of child))))
     (char? x) (do (.writeByte out 19) (.writeChar out (int x)))
-    (ratio? x) (do (.writeByte out 20) (text! out (.numerator ^Ratio x) state)
-                  (text! out (.denominator ^Ratio x) state))
+    (ratio? x)
+    (do (require-key-decode! state)
+        (.writeByte out 20)
+        (text! out (.numerator ^Ratio x) state)
+        (text! out (.denominator ^Ratio x) state))
     (satisfies? value/IQuerySourceValue x)
-    (do (.writeByte out 21) (payload! out (encode x (:limits state)) state))
+    (do (require-key-decode! state)
+        (.writeByte out 21) (payload! out (encode x (:limits state)) state))
     (instance? Integer x) (do (.writeByte out 22) (.writeInt out (int x)))
     (instance? Short x) (do (.writeByte out 23) (.writeShort out (int x)))
     (instance? Byte x) (do (.writeByte out 24) (.writeByte out (int x)))
@@ -301,6 +318,12 @@
     31 (OffsetTime/of (LocalTime/ofNanoOfDay (.readLong in)) (ZoneOffset/ofTotalSeconds (.readInt in)))
     (invalid!)))
 
+(defn- decode-child [^bytes bytes state depth]
+  (let [in (DataInputStream. (ByteArrayInputStream. bytes))
+        node (decode-node in state depth)]
+    (ensure! (zero? (.available in)))
+    node))
+
 (deftype EntityRef [descriptor type-wire key-wire ^long retained ^long nodes ^long depth]
   value/IQuerySourceValue
   (-logical-type [_] descriptor)
@@ -351,36 +374,42 @@
   ([descriptor] (reference-constructor descriptor codec-limits))
   ([descriptor limits]
    (try
-     (preflight! descriptor (budget limits) 0 true)
-     (validate-type! descriptor)
      (let [limits (into {} (limits! limits))
-           encoded (budget limits)
-           type-wire (immutable-bytes (encode-child (metadata-normalize descriptor) encoded 1))
-           inspected (budget limits)
-           _ (node! inspected 0)
-           descriptor (decode-node (DataInputStream. (ByteArrayInputStream. (byte-array-of type-wire))) inspected 1)
+           _ (preflight! descriptor (budget limits) 0 true)
+           _ (validate-type! descriptor)
+           type-bytes (encode-child (metadata-normalize descriptor)
+                                    (budget limits) 1)
+           type-wire (immutable-bytes type-bytes)
+           inspected (budget limits 1 0)
+           descriptor (decode-child type-bytes inspected 1)
            types (get-in descriptor [:parameters :key-types])
-           encoded-nodes @(:nodes encoded)
-           type-nodes @(:nodes inspected) type-depth @(:depth inspected)
-           base (+' 256 (value/value-charge descriptor) (value/value-charge type-wire))]
+           type-nodes @(:nodes inspected)
+           type-depth @(:depth inspected)
+           key-byte-cap (- (:max-bytes limits) 12 (count type-wire))
+           base (+' 256 (value/value-charge descriptor)
+                    (value/value-charge type-wire))]
        (fn [key]
          (try
            (preflight! key (budget limits) 0 true)
-           (ensure! (and (vector? key) (= (count types) (count key))
+           (ensure! (and (vector? key)
+                         (= (count types) (count key))
                          (every? true? (map key-matches? types key))))
-           (let [state (budget limits)
-                 _ (vreset! (:nodes state) encoded-nodes)
-                 key-wire (immutable-bytes (encode-child (key-normalize key) state 1))
-                 inspected (budget limits)
-                 _ (vreset! (:nodes inspected) type-nodes)
-                 _ (vreset! (:depth inspected) type-depth)
-                 ;; Nested reference envelopes still contribute their complete
-                 ;; depth/node counts, including the outer envelope node.
-                 _ (decode-node (DataInputStream. (ByteArrayInputStream. (byte-array-of key-wire))) inspected 1)
+           (let [decode? (volatile! false)
+                 state (assoc (budget limits type-nodes type-depth)
+                              :decode-key? decode?)
+                 key-bytes (encode-child (key-normalize key) state 1)
+                 _ (ensure! (<= (alength key-bytes) key-byte-cap))
+                 key-wire (immutable-bytes key-bytes)
+                 ;; Decoding can expose duplicate collection members, validate
+                 ;; number text, and count the contents of nested envelopes.
+                 measured (if @decode?
+                            (let [state (budget limits type-nodes type-depth)]
+                              (decode-child key-bytes state 1)
+                              state)
+                            state)
                  retained (+' base (value/value-charge key-wire))]
-             (ensure! (<= (+ 12 (count type-wire) (count key-wire)) (:max-bytes limits)))
              (EntityRef. descriptor type-wire key-wire (long retained)
-                         (long @(:nodes inspected)) (long @(:depth inspected))))
+                         (long @(:nodes measured)) (long @(:depth measured))))
            (catch Exception _ (invalid!)))))
      (catch Exception _ (invalid!)))))
 
@@ -393,8 +422,7 @@
 (defn key-tuple
   "Return a detached typed key tuple. Mutating returned leaves cannot change x."
   [^EntityRef x]
-  (decode-node (DataInputStream. (ByteArrayInputStream. (byte-array-of (.-key-wire x))))
-               (budget codec-limits) 0))
+  (decode-child (byte-array-of (.-key-wire x)) (budget codec-limits) 0))
 
 (defn encode
   "Return experimental wire bytes for x, enforcing limits before allocation."
@@ -408,10 +436,11 @@
      (ensure! (and (<= (.-nodes x) (:max-nodes limits))
                    (<= (.-depth x) (:max-depth limits))))
      (let [bytes (ByteArrayOutputStream. n)
-           out (DataOutputStream. bytes)]
+           out (DataOutputStream. bytes)
+           state {:limits limits}]
        (doseq [b magic] (.writeByte out b))
-       (payload! out (byte-array-of (.-type-wire x)) (budget limits))
-       (payload! out (byte-array-of (.-key-wire x)) (budget limits))
+       (payload! out (byte-array-of (.-type-wire x)) state)
+       (payload! out (byte-array-of (.-key-wire x)) state)
        (.toByteArray bytes)))))
 
 (defn- decode-reference [bytes state depth]
@@ -420,11 +449,8 @@
     (let [in (DataInputStream. (ByteArrayInputStream. bytes))]
       (node! state depth)
       (ensure! (= magic (mapv (fn [_] (.readUnsignedByte in)) (range 4))))
-      (let [read-node (fn []
-                        (let [part (DataInputStream. (ByteArrayInputStream. (read-payload in state)))
-                              node (decode-node part state (inc depth))]
-                          (ensure! (zero? (.available part)))
-                          node))
+      (let [read-node #(decode-child (read-payload in state)
+                                     state (inc depth))
             descriptor (read-node)
             key (read-node)
             x (entity-ref descriptor key limits)]
@@ -436,7 +462,7 @@
   ([bytes] (decode bytes codec-limits))
   ([bytes limits]
    (try
-     (decode-reference bytes (budget limits) 0)
+     (decode-reference bytes (budget (limits! limits)) 0)
      (catch Exception _ (invalid!)))))
 
 (defn bind-codec!

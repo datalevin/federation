@@ -25,13 +25,18 @@
   (ensure! (and (vector? table) (= 2 (count table)) (every? identifier? table)) :mapping)
   table)
 
-(defn profile! [{:keys [valid-path?]} profile]
-  (let [{:keys [path compute-context-id max-row-bytes]} (merge {:max-row-bytes 16384} profile)]
-    (ensure! (and (map? profile) (every? #{:path :compute-context-id :max-row-bytes} (keys profile))
+(defn profile!
+  "Validate a runtime profile. An engine adds its own keys through
+  :profile-defaults and validates their values with :valid-profile?."
+  [{:keys [valid-path? profile-defaults valid-profile?]} profile]
+  (let [merged (merge {:max-row-bytes 16384} profile-defaults profile)
+        {:keys [path compute-context-id max-row-bytes]} merged
+        allowed (into #{:path :compute-context-id :max-row-bytes} (keys profile-defaults))]
+    (ensure! (and (map? profile) (every? allowed (keys profile))
                   (identifier? path) (or (nil? valid-path?) (valid-path? path)) (some? compute-context-id)
-                  (pos-int? max-row-bytes) (<= max-row-bytes 1048576)) :profile)
-    {:path (.getAbsolutePath (io/file path)) :compute-context-id compute-context-id
-     :max-row-bytes max-row-bytes}))
+                  (pos-int? max-row-bytes) (<= max-row-bytes 1048576)
+                  (or (nil? valid-profile?) (valid-profile? merged))) :profile)
+    (assoc (select-keys merged allowed) :path (.getAbsolutePath (io/file path)))))
 
 (defn check! [{:keys [control]}]
   (when control (spi/check-active! control)))
@@ -47,7 +52,15 @@
   (when resource
     (try (.close ^AutoCloseable resource) (catch Exception _ nil))))
 
-(defn connect! ^Connection [{:keys [connect!]} {:keys [path] :as profile}]
+(defn disconnect!
+  "Return a connection obtained from connect!. Never throws."
+  [{:keys [disconnect!]} profile connection]
+  (when connection
+    (if disconnect!
+      (try (disconnect! profile connection) (catch Exception _ nil))
+      (close! connection))))
+
+(defn connect! ^Connection [{:keys [connect!] :as engine} {:keys [path] :as profile}]
   (ensure! (.isFile (io/file path)) :acquisition)
   (call! nil :acquisition
          #(let [^Connection connection (connect! profile)]
@@ -55,7 +68,7 @@
               (.setAutoCommit connection false)
               (ensure! (.isReadOnly connection) :acquisition)
               connection
-              (catch Throwable e (close! connection) (throw e))))))
+              (catch Throwable e (disconnect! engine profile connection) (throw e))))))
 
 (defn interrupt! [active]
   (when-let [^Statement statement @active]

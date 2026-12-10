@@ -142,7 +142,13 @@
 
 (def ^:private empty-vector-bytes (value/value-charge []))
 
-(defn- fetch! [{:keys [columns state session-state control metrics n dependent?] :as cursor} max-rows max-bytes]
+(defn- window-cap
+  "Bytes a batch may reserve: a sixteenth of the query's retained-memory
+  budget, so in-flight batches leave room for query state, but at least 64 KiB."
+  ^long [request]
+  (max 65536 (quot (long (get-in request [:limits :retained-bytes] 0)) 16)))
+
+(defn- fetch! [{:keys [columns state session-state control metrics n dependent? window-cap] :as cursor} max-rows max-bytes]
   (let [check! #(active! session-state control)
         observe! (fn [_] (check!))
         first-entry (next-entry! cursor)
@@ -160,7 +166,7 @@
             (throw (ex-info "Dataset batch exceeds its byte budget"
                             {:error :query-source/limit :phase :batch :category :batch-bytes
                              :maximum max-bytes :attempted first-charge})))
-        window (max (long first-charge) (min (long max-bytes) 65536))
+        window (max (long first-charge) (min (long max-bytes) (long window-cap)))
         reservation (when (pos? first-charge)
                       (spi/reserve! control {:retained-bytes window :in-flight-batches 1}))]
     (try
@@ -191,7 +197,7 @@
           dependent? (assoc :binding-ids ids)))
       (catch Throwable e (when reservation (spi/release! reservation)) (throw e)))))
 
-(defrecord Cursor [control project tasks columns n dependent? state session-state metrics reservation on-close]
+(defrecord Cursor [control project tasks columns n dependent? window-cap state session-state metrics reservation on-close]
   spi/IQuerySourceCursor
   (-next-batch! [this request]
     (let [{:keys [max-rows max-bytes]} request
@@ -240,7 +246,7 @@
             (let [tasks (tasks data plan inputs)
                   cursor (->Cursor control (atom (row-projector data identity-attribute plan #(active! state control)))
                                    tasks (:columns plan) (if tasks (count tasks) (:rows data))
-                                   (boolean (seq requires)) (atom {:index 0}) state
+                                   (boolean (seq requires)) (window-cap request) (atom {:index 0}) state
                                    (atom {:batches 0 :rows 0 :charged-bytes 0 :read-rows 0 :read-bytes nil
                                           :external-requests 0 :elapsed-ns 0}) token
                                    #(swap! state dissoc :cursor))]

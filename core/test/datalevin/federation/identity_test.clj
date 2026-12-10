@@ -250,6 +250,34 @@
       (let [outer (type-for [t])]
         (recur outer (ref/entity-ref outer [x]) (inc depth))))))
 
+(deftest key-construction-counts-the-complete-wire-envelope
+  (let [type (type-for [:data])
+        wide [(vec (range 80))]
+        inner (ref/entity-ref type wide)]
+    (doseq [[key nodes depth] [[wide 102 4] [[inner] 124 7]]]
+      (let [x (ref/entity-ref type key)
+            wire (ref/encode x)
+            exact {:max-bytes (alength wire)
+                   :max-nodes nodes
+                   :max-depth depth}]
+        (is (= x (ref/entity-ref type key exact) (ref/decode wire exact)))
+        (doseq [limit (keys exact)
+                :let [smaller (update exact limit dec)]]
+          (is (thrown? clojure.lang.ExceptionInfo
+                       (ref/entity-ref type key smaller)))
+          (is (thrown? clojure.lang.ExceptionInfo (ref/encode x smaller)))
+          (is (thrown? clojure.lang.ExceptionInfo
+                       (ref/decode wire smaller))))))))
+
+(deftest decoded-key-collisions-are-rejected
+  (let [construct (ref/reference-constructor (type-for [:data]))
+        unqualified (keyword "part")
+        empty-namespace (keyword "" "part")]
+    (is (not= unqualified empty-namespace))
+    (doseq [x [{unqualified 1 empty-namespace 2}
+               #{unqualified empty-namespace}]]
+      (is (thrown? clojure.lang.ExceptionInfo (construct [x]))))))
+
 (deftest nippy-and-explicit-storage-hooks
   (let [x (ref/entity-ref (type-for [:long]) [7])
         registry (udf/create-registry)]

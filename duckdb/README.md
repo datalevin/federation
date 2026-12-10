@@ -73,6 +73,12 @@ with a native database, include both in `:in` and bind a common business key.
   before JDBC decodes it. Use `:query-source :limits` for the Datalevin batch,
   retained-memory, and request budgets. The request budget covers acquisition
   and statements. DuckDB manages its own native execution memory.
+- Queries on one file share a read-only DuckDB instance, and each query reads
+  from its own connection and snapshot. The instance stays open for `:idle-ms`
+  (default 5000) after the last query ends; `0` closes it at once. While it is
+  open, its shared file lock keeps writers out, in this process and in others,
+  so cached reads are never stale. Call `(duckdb/release! profile)` before
+  writing to the file. An instance in use closes when its last query ends.
 
 Run the DuckDB integration tests against temporary local files.
 
