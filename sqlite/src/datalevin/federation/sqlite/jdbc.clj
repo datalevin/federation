@@ -114,9 +114,40 @@
                            (ensure! (bytes? x) :fetch)
                            (if (= :string type) (decode-text x (get encodings encoding)) x)))))
 
+(def ^:private counts
+  "Row counts by [path table], with the file state they were counted at."
+  (atom {}))
+
+(defn- file-stamp [path]
+  ;; WAL commits change the -wal file before a checkpoint changes the database.
+  (mapv (fn [suffix] (let [f (io/file (str path suffix))] [(.lastModified f) (.length f)]))
+        ["" "-wal"]))
+
+(defn- row-count!
+  "The table's row count, recounted only after its file changes: count(*)
+  walks the table, a few milliseconds per million rows."
+  [context {:keys [table]}]
+  (let [path (get-in context [:profile :path])
+        stamp (file-stamp path)
+        cached (get @counts [path table])]
+    (if (= stamp (:stamp cached))
+      (:rows cached)
+      (let [rows (first (jdbc/rows! context :acquisition (str "SELECT count(*) FROM " (jdbc/relation table)) []
+                                    (fn [^ResultSet rs] (.getLong rs 1))))]
+        ;; A write during the count leaves a newer stamp, so it is counted again.
+        (swap! counts assoc [path table] {:stamp stamp :rows rows})
+        rows))))
+
+(defn- binary-order
+  "BINARY collation compares encoded bytes, which is code-point order only
+  for UTF-8."
+  [column {:keys [encoding]}]
+  (when (= "UTF-8" encoding) (str column " COLLATE BINARY")))
+
 (def engine
   {:provider :sqlite :domain-tag :sqlite/table :label "SQLite"
    :key-types #{:long :string :bytes} :logical-type logical-type
    :filter-types #{:long :string :bytes :double}
    :catalog-keys [:encoding :strict? :rowid-key?]
-   :connect! connect! :catalog! catalog! :projection projection :scalar scalar})
+   :connect! connect! :catalog! catalog! :projection projection :scalar scalar
+   :row-count! row-count! :binary-order binary-order})

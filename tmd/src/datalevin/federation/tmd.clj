@@ -1,6 +1,7 @@
 (ns datalevin.federation.tmd
   "Columnar tech.ml.dataset snapshots for Datalevin queries."
-  (:require [datalevin.federation.mapping :as mapping]
+  (:require [clojure.string :as str]
+            [datalevin.federation.mapping :as mapping]
             [datalevin.federation.pattern :as pattern]
             [datalevin.federation.tmd.mapping :as tm :refer [ensure! fail!]]
             [datalevin.federation.tmd.snapshot :as snapshot]
@@ -17,13 +18,34 @@
 (def ^:private context-keys [:control :query-id :spi-version :features :authorization :consistency :limits])
 (def ^:private route-keys [:region-id :source-symbol :scope-id])
 
-(defn- estimate [dependent?]
+(defn- unknown-estimate [dependent?]
   (assoc (zipmap (if dependent?
                    [:startup-ns :per-binding-ns :rows-per-binding :row-bytes :requests-per-open
                     :requests-per-binding :transfer-bytes-per-binding :peak-retained-bytes]
                    [:startup-ns :run-ns :rows :row-bytes :requests-per-open :transfer-bytes :peak-retained-bytes])
                  (repeat nil))
          :confidence :unknown :provenance {:kind :unknown :id nil :observed-at-ms nil :valid-for-ms nil}))
+
+(defn- estimate
+  "The dataset's row count is exact. A key lookup returns at most one row; a
+  known non-key value keeps the textbook twentieth of a scan."
+  [{:keys [kind requires clauses bindings]} identity-attribute rows]
+  (let [dependent? (boolean (seq requires))
+        filtered? (some (fn [{:keys [terms attribute]}]
+                          (let [[tag x] (nth terms 2)]
+                            (and (not= attribute identity-attribute)
+                                 (or (= :const tag) (and (= :var tag) (contains? bindings x))))))
+                        clauses)
+        [n kind confidence] (cond
+                              (not= :attribute-enumeration kind) [(min 1.0 (double rows)) :statistics :medium]
+                              filtered? [(* 0.05 (double rows)) :heuristic :low]
+                              :else [(double rows) :exact :high])]
+    (assoc (unknown-estimate dependent?)
+           (if dependent? :rows-per-binding :rows) n
+           :confidence confidence
+           :provenance {:kind kind :id "tmd-dataset-rows-v1"
+                        ;; The application keeps the captured dataset unchanged.
+                        :observed-at-ms (System/currentTimeMillis) :valid-for-ms nil})))
 
 (defn- active! [state control]
   (spi/check-active! control)
@@ -35,11 +57,16 @@
     (when-not types (fail! :query-source/unsupported :planning))
     (mapv #(hash-map :type % :nullable? false) [entity-type :keyword value-type])))
 
-(defn- output-columns [terms columns]
-  (reduce (fn [result [[tag variable] column]]
-            (if (and (= :var tag) (not-any? #(= variable (:variable %)) result))
-              (conj result (assoc column :variable variable))
-              result)) [] (map vector terms columns)))
+(defn- output-columns
+  "Output columns of the covered clauses, each variable once."
+  [clauses]
+  (reduce (fn [result {:keys [terms types]}]
+            (reduce (fn [result [[tag variable] column]]
+                      (if (and (= :var tag) (not-any? #(= variable (:variable %)) result))
+                        (conj result (assoc column :variable variable))
+                        result))
+                    result (map vector terms types)))
+          [] clauses))
 
 (defn- lookup
   "A key lookup through the term, when a constant, planning binding, or
@@ -56,16 +83,54 @@
       (and (= :var tag) (not known?) (some #{input} (:available-inputs request)))
       {:kind kind :requires [input]})))
 
-(defn- plans [descriptor identity-attribute request {:keys [id terms]}]
-  (let [attribute (second (nth terms 1))
-        columns (term-columns descriptor attribute)
+(defn- unit-plans
+  "Alternatives over one clause set: a scan, an entity lookup, and a value
+  lookup on each identity pattern. The first clause anchors the scan."
+  [descriptor identity-attribute request patterns]
+  (let [clauses (mapv (fn [{:keys [id terms]}]
+                        (let [attribute (second (nth terms 1))]
+                          {:id id :terms terms :attribute attribute :types (term-columns descriptor attribute)}))
+                      patterns)
+        anchor (first clauses)
         base (merge (select-keys request (conj route-keys :bindings))
-                    {:anchor id :terms terms :attribute attribute :columns (output-columns terms columns)})]
-    (mapv (fn [path] (merge base path {:id (keyword (str "dataset-" (name (:kind path))) (str id))}))
-          (remove nil? [{:kind :attribute-enumeration :requires []}
-                        (lookup request (first terms) (first columns) :entity-lookup)
-                        (when (= attribute identity-attribute)
-                          (lookup request (nth terms 2) (nth columns 2) :value-lookup))]))))
+                    {:clauses clauses :columns (output-columns clauses)})
+        suffix (str/join "-" (map :id clauses))]
+    (into []
+          (comp (filter first)
+                (map (fn [[path {:keys [id terms]}]]
+                       (merge base path {:anchor id :terms terms
+                                         :id (keyword (str "dataset-" (name (:kind path))) suffix)}))))
+          (concat [[{:kind :attribute-enumeration :requires []} anchor]
+                   [(lookup request (first (:terms anchor)) (first (:types anchor)) :entity-lookup) anchor]]
+                  (for [{:keys [terms types attribute] :as clause} clauses
+                        :when (= attribute identity-attribute)]
+                    [(lookup request (nth terms 2) (nth types 2) :value-lookup) clause])))))
+
+(defn- plans
+  "Fused alternatives for patterns sharing an entity variable or constant,
+  then single-pattern ones, within the response cap. Keys are unique and each
+  attribute is one column, so a row has one value per attribute and fusing is
+  the join. A scan of every unit that partitions the patterns stays, so a
+  schedule always exists."
+  [descriptor identity-attribute request]
+  (let [patterns (filterv #(= :pattern (:kind %)) (:clauses request))
+        fused (->> patterns
+                   (remove #(= :ignore (ffirst (:terms %))))
+                   (group-by #(first (:terms %)))
+                   vals
+                   (filter #(< 1 (count %)))
+                   (sort-by #(:id (first %)))
+                   vec)
+        single (mapv vector patterns)
+        fused-ids (into #{} (comp cat (map :id)) fused)
+        partition (concat fused (remove #(fused-ids (:id (first %))) single))
+        maximum (get request :max-alternatives 32)
+        _ (when (> (count partition) maximum) (fail! :query-source/limit :planning))
+        unit #(unit-plans descriptor identity-attribute request %)
+        required (into [] (comp (mapcat unit) (filter #(= :attribute-enumeration (:kind %)))) partition)
+        required-ids (set (map :id required))]
+    (into required (comp (mapcat unit) (remove #(required-ids (:id %))) (take (- maximum (count required))))
+          (concat fused single))))
 
 (defn- candidate [binding-id bindings kind supplied]
   ;; A row found through a reference denotes that reference exactly.
@@ -88,25 +153,34 @@
               inputs))
       :else (into [] (keep identity) [(task nil bindings key-value)]))))
 
-(defn- row-projector [{:keys [readers read-key make-ref]} identity-attribute
-                      {:keys [attribute columns terms bindings]} check!]
-  (let [identity? (= attribute identity-attribute)
-        read-value (get readers attribute)
-        value-term [(nth terms 2)]
-        entity? (not= :ignore (ffirst terms))
-        scan [(candidate nil bindings nil nil)]]
+(defn- row-projector
+  "Match one row against its candidate bindings, joining the covered clauses
+  through their shared entity. A missing value in any clause drops the row."
+  [{:keys [readers read-key make-ref]} identity-attribute {:keys [clauses columns bindings]} check!]
+  (let [readers (mapv #(when-not (= identity-attribute (:attribute %)) (get readers (:attribute %))) clauses)
+        key? (some #(= identity-attribute (:attribute %)) clauses)
+        entity? (not= :ignore (ffirst (:terms (first clauses))))
+        scan [(candidate nil bindings nil nil)]
+        n (count clauses)
+        each (fn [bindings vs f]
+               (loop [bound bindings i 0]
+                 (if (= i n) bound
+                     (when-let [bound (f bound (nth clauses i) (nth vs i))] (recur bound (inc i))))))]
     (fn [row candidates]
-      (let [key (when identity? (read-key row))
-            v (if identity? (if (= 1 (count key)) (first key) key) (read-value row check!))
+      (let [key (when key? (read-key row))
+            vs (mapv (fn [read]
+                       (if read (read row check!) (if (= 1 (count key)) (first key) key)))
+                     readers)
             built (volatile! nil)]
-        (when (some? v)
+        (when (every? some? vs)
           (into []
                 (keep (fn [{:keys [binding-id bindings entity]}]
-                        ;; Test the value before paying for an entity reference.
-                        (when (pattern/match bindings value-term [v])
+                        ;; Test the values before paying for an entity reference.
+                        (when (each bindings vs (fn [bound {:keys [terms]} v] (pattern/match bound [(nth terms 2)] [v])))
                           (let [e (when entity?
                                     (or entity @built (vreset! built (make-ref (or key (read-key row))))))]
-                            (when-let [matched (pattern/match bindings terms [e attribute v])]
+                            (when-let [matched (each bindings vs (fn [bound {:keys [terms attribute]} v]
+                                                                  (pattern/match bound terms [e attribute v])))]
                               [(mapv matched (map :variable columns)) binding-id])))))
                 (or candidates scan)))))))
 
@@ -279,23 +353,22 @@
                     (= (:query-id request) (get-in session [:request :query-id]))
                     (= (:scope-id request) (get-in descriptor [:scope :id]))) :planning)
       {:alternatives
-       (mapv (fn [{:keys [id kind anchor requires columns] :as plan}]
+       (mapv (fn [{:keys [id kind anchor requires columns clauses] :as plan}]
                (let [handle (Object.)
                      reservation (spi/reserve! control {:retained-bytes (+ 2048 (* 2 (value/value-charge plan)))})]
                  (try
                    (swap! state assoc-in [:plans handle] (value/owned-copy plan #(spi/check-active! control)))
                    (swap! reservations conj reservation)
-                   {:id id :plan handle :covers #{anchor} :prefilters #{} :requires requires
+                   {:id id :plan handle :covers (into #{} (map :id) clauses) :prefilters #{} :requires requires
                     :columns columns :scope-id (:scope-id request) :completion :all-bindings
-                    :constraints constraints :estimate (estimate (boolean (seq requires)))
+                    :constraints constraints :estimate (estimate plan identity-attribute (:rows @(:pinned session)))
                     :access {:kind kind :anchor-clause anchor}
                     :properties {:replay :identical :ordering [] :blocking-state :none}
                     :explain {:label (if (= :attribute-enumeration kind)
                                        "tech.ml.dataset column scan"
                                        "tech.ml.dataset key lookup")}}
                    (catch Throwable e (spi/release! reservation) (throw e)))))
-             (mapcat #(plans descriptor identity-attribute request %)
-                     (filter #(= :pattern (:kind %)) (:clauses request))))})))
+             (plans descriptor identity-attribute request))})))
 
 (defn source
   "Create a reusable source for a caller-owned :dataset and validate its keys.

@@ -1,6 +1,6 @@
 (ns datalevin.federation.sqlite-test
   (:require [clojure.java.io :as io]
-            [clojure.test :refer [deftest is use-fixtures]]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [datalevin.core :as d]
             [datalevin.federation.entity-ref :as ref]
             [datalevin.federation.sql.jdbc :as jdbc]
@@ -259,3 +259,81 @@
         (spi/-close-session! session)
         (control/close! ctl)
         (is (every? zero? (vals (dissoc (control/usage ctl) :external-requests))))))))
+
+(defn- steps [q source & args]
+  (mapcat :steps (:regions (apply d/explain {:run? true} q source args))))
+
+(defn- read-rows [q source & args]
+  (reduce + (map #(get-in % [:metrics :read-rows]) (:cursors (apply d/explain {:run? true} q source args)))))
+
+(deftest fuses-patterns-on-one-entity
+  (sql! "CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT, nick TEXT, age INT, team INT)"
+        "INSERT INTO people VALUES (1, 'Ada', 'ada', 36, 7), (2, 'Grace', 'Grace', NULL, 8),
+                                   (3, NULL, 'x', 40, 7), (4, 'Edsger', 'Edsger', 72, NULL)")
+  (let [source (sqlite/source (accept "people" :test/people :person/id
+                                      {:person/name "name" :person/nick "nick" :person/age "age" :person/team "team"})
+                              *profile*)
+        two '[:find ?n ?a :in $s :where [$s ?e :person/name ?n] [$s ?e :person/age ?a]]
+        conn (d/create-conn nil {:pick/id {:db/valueType :db.type/long}} {:kv-opts {:inmemory? true}})]
+    (try
+      (is (= #{["Ada" 36] ["Edsger" 72]} (d/q two source)))
+      (is (= [#{0 1}] (map :covers (steps two source))))
+      (is (= 2 (read-rows two source)) "SQL enforces every attribute's existence")
+      (is (= #{["Ada"] ["Edsger"]}
+             (d/q '[:find ?n :in $s :where [$s ?e :person/name ?n] [$s ?e :person/age _]] source)))
+      (is (= #{["Grace"] ["Edsger"]}
+             (d/q '[:find ?n :in $s :where [$s ?e :person/name ?n] [$s ?e :person/nick ?n]] source))
+          "a shared value variable joins exactly")
+      (is (= #{[1 "Ada" "Ada"] [2 "Grace" "Grace"] [4 "Edsger" "Edsger"]}
+             (d/q '[:find ?id ?a ?b :in $s :where
+                    [$s ?e :person/id ?id] [$s ?e :person/name ?a] [$s ?e :person/name ?b]] source)))
+      (is (= #{["Ada"]} (d/q '[:find ?n :in $s :where [$s ?e :person/team 7] [$s ?e :person/name ?n]] source)))
+      (testing "distinct entity variables and `_` entities are not fused"
+        (is (= #{["Ada" "ada"] ["Ada" "x"] ["Grace" "Grace"]}
+               (d/q '[:find ?n ?k :in $s :where [$s ?a :person/team ?t] [$s ?a :person/name ?n]
+                      [$s ?b :person/team ?t] [$s ?b :person/nick ?k]] source)))
+        (is (= 9 (count (d/q '[:find ?n ?a :in $s :where [$s _ :person/name ?n] [$s _ :person/age ?a]] source)))))
+      (testing "dependent lookups fetch every fused attribute"
+        (d/transact! conn [{:pick/id 1} {:pick/id 2} {:pick/id 4}])
+        (let [q '[:find ?n ?a :in $ $s :where [?p :pick/id ?id]
+                  [$s ?e :person/id ?id] [$s ?e :person/name ?n] [$s ?e :person/age ?a]]]
+          (is (= #{["Ada" 36] ["Edsger" 72]} (d/q q @conn source)))
+          (is (some #(= 3 (count (:covers %))) (steps q @conn source)))))
+      (finally (d/close conn)))))
+
+(deftest pushes-predicates-as-superset-filters
+  (sql! "CREATE TABLE words (id INTEGER PRIMARY KEY, w TEXT COLLATE NOCASE, n INT, x REAL)"
+        "INSERT INTO words VALUES (1, 'apple', 1, 0.5), (2, 'Banana', 2, 1.5), (3, 'cherry', 3, 2.5),
+                                  (4, 'APPLE pie', 4, 3.5), (5, 'éclair', 5, 4.5), (6, 'b', 6, -1.0)")
+  (let [source (sqlite/source (accept "words" :test/words :word/id {:word/w "w" :word/n "n" :word/x "x"}) *profile*)
+        words (fn [predicate]
+                (set (map first (d/q {:find '[?w] :in '[$s]
+                                      :where [['$s '?e :word/w '?w] ['$s '?e :word/n '?n] ['$s '?e :word/x '?x]
+                                              [predicate]]} source))))
+        pushed (fn [predicate]
+                 (let [q {:find '[?w] :in '[$s]
+                          :where [['$s '?e :word/w '?w] ['$s '?e :word/n '?n] ['$s '?e :word/x '?x] [predicate]]}]
+                   [(mapcat :prefilters (steps q source)) (read-rows q source)]))]
+    (is (= #{"APPLE pie" "éclair" "b"} (words '(> ?n 3))))
+    (is (= [1 3] (update (pushed '(> ?n 3)) 0 count)))
+    (is (= #{"APPLE pie" "éclair" "b"} (words '(< 3 ?n))))
+    (is (= 3 (second (pushed '(< 3 ?n)))))
+    (is (= #{"cherry" "APPLE pie" "éclair"} (words '(>= ?x 2.5))))
+    (testing "an ASCII cutoff uses binary order despite the column's collation"
+      (is (= #{"apple" "Banana" "APPLE pie"} (words '(< ?w "b"))))
+      (is (= 3 (second (pushed '(< ?w "b"))))))
+    (testing "a non-ASCII cutoff stays in core"
+      (is (= #{"apple" "Banana" "cherry" "APPLE pie" "b"} (words '(< ?w "é"))))
+      (is (= [[] 6] (pushed '(< ?w "é")))))
+    (testing "SQLite LIKE ignores case, so core removes its extra rows"
+      (is (= #{"apple"} (words '(like ?w "app%"))))
+      (is (= 2 (second (pushed '(like ?w "app%"))))))))
+
+(deftest estimates-come-from-the-table-row-count
+  (let [source (sqlite/source (orders) *profile*)
+        scan '[:find ?t :in $s :where [$s ?e :order/title ?t]]
+        estimate (fn [q & args] (:estimate (first (apply steps q source args))))]
+    (is (= 3.0 (:rows (estimate scan))))
+    (is (= 1.0 (:rows (estimate '[:find ?t :in $s ?id :where [$s ?e :order/id ?id] [$s ?e :order/title ?t]] 1))))
+    (sql! "INSERT INTO orders (id, title) VALUES (4, 'Edsger'), (5, 'Barbara')")
+    (is (= 5.0 (:rows (estimate scan))) "a changed file is counted again")))

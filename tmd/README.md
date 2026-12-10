@@ -66,6 +66,9 @@ same key and type. A composite key is returned as a tuple in declaration order.
   charge the index to each query. Cursors read the original dataset columns in
   batches and check attribute types as they read. Query
   batches own their values, including copies of mutable values like byte arrays.
+- Patterns on the same entity variable or constant read one row for all their
+  columns instead of joining separate scans. Join planning uses the dataset's
+  exact row count.
 - Keep the dataset's backing data and missing-value masks stable and open while
   the source is in use. The application owns the dataset storage. Query limits
   account for adapter state and batches.

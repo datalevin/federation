@@ -74,6 +74,17 @@ the mapped columns and primary key again when a query opens the source.
   INTEGER, TEXT, BLOB, or REAL) are filtered in SQL, so an index on the column
   helps. Results still follow Datalevin equality even for columns with a
   SQLite collation such as `NOCASE`.
+- Patterns on the same entity variable or constant become one SQL row access:
+  `[?e :a ?x] [?e :b ?y]` reads both columns from one `SELECT`, requiring
+  both to be non-null. Distinct entity variables and `_` entities stay
+  separate accesses.
+- Comparisons of an attribute with a constant (`<`, `<=`, `>`, `>=`, `=`,
+  `in`) and `like` patterns also filter rows in SQL. Datalevin still evaluates
+  each predicate, so SQL only narrows the rows read: integer and REAL bounds,
+  ASCII string bounds compared with `COLLATE BINARY` in UTF-8 databases, and
+  `LIKE`, which ignores ASCII case in SQLite.
+- Join planning uses each table's row count. The count is taken when a query
+  starts and reused until the database or its WAL file changes.
 - Save mappings with the provider keyword `:sqlite`. Runtime profiles supply
   the path separately. Accept a fresh mapping after changing the mapped
   columns or primary key. [Persisted definitions](../README.md#persisted-definitions)

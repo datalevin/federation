@@ -1,6 +1,6 @@
 (ns datalevin.federation.duckdb-test
   (:require [clojure.java.io :as io]
-            [clojure.test :refer [deftest is use-fixtures]]
+            [clojure.test :refer [deftest is testing use-fixtures]]
             [datalevin.core :as d]
             [datalevin.federation.duckdb :as duckdb]
             [datalevin.federation.duckdb.jdbc :as transport]
@@ -195,3 +195,33 @@
       (jdbc/disconnect! transport/engine profile connection)
       (is (nil? (transport/cached-sessions path))))
     (is (= :query-source/invalid (category #(duckdb/source accepted (assoc *profile* :idle-ms -1)))))))
+
+(defn- steps [q source & args]
+  (mapcat :steps (:regions (apply d/explain {:run? true} q source args))))
+
+(defn- read-rows [q source & args]
+  (reduce + (map #(get-in % [:metrics :read-rows]) (:cursors (apply d/explain {:run? true} q source args)))))
+
+(deftest fuses-patterns-and-pushes-predicates
+  (sql! "CREATE TABLE words (id BIGINT PRIMARY KEY, w VARCHAR COLLATE NOCASE, n BIGINT, x DOUBLE)"
+        "INSERT INTO words VALUES (1, 'apple', 1, 0.5), (2, 'Banana', 2, 1.5), (3, 'cherry', NULL, 2.5),
+                                  (4, 'APPLE pie', 4, 3.5), (5, 'éclair', 5, 4.5), (6, 'b', 6, 'NaN')")
+  (let [source (duckdb/source (accept ["main" "words"] :test/words :word/id {:word/w "w" :word/n "n" :word/x "x"})
+                              *profile*)
+        q (fn [predicate] {:find '[?w] :in '[$s]
+                           :where [['$s '?e :word/w '?w] ['$s '?e :word/n '?n] ['$s '?e :word/x '?x] [predicate]]})
+        words #(set (map first (d/q (q %) source)))]
+    (is (= [#{0 1 2}] (map :covers (steps (q '(> ?n 0)) source))))
+    (is (= #{"apple" "Banana" "APPLE pie" "éclair" "b"} (words '(> ?n 0))) "a null attribute removes its row")
+    (is (= #{"APPLE pie" "éclair" "b"} (words '(> ?n 3))))
+    (is (= 3 (read-rows (q '(> ?n 3)) source)))
+    (testing "NaN sorts above every double in DuckDB; core removes it"
+      (is (= #{"APPLE pie" "éclair"} (words '(> ?x 3.0))))
+      (is (= #{"apple" "Banana"} (words '(< ?x 2.0)))))
+    (testing "an ASCII cutoff uses binary order despite the column's collation"
+      (is (= #{"apple" "Banana" "APPLE pie"} (words '(< ?w "b"))))
+      (is (= 3 (read-rows (q '(< ?w "b")) source))))
+    (testing "LIKE follows a NOCASE collation, and core removes the extra rows"
+      (is (= #{"apple"} (words '(like ?w "app%"))))
+      (is (= 2 (read-rows (q '(like ?w "app%")) source))))
+    (is (= 6.0 (get-in (first (steps '[:find ?w :in $s :where [$s ?e :word/w ?w]] source)) [:estimate :rows])))))

@@ -145,10 +145,21 @@
     (when (.wasNull result) (jdbc/fail! :query-source/limit :fetch))
     x))
 
+(defn- row-count!
+  "The table's row count from DuckDB's catalog, without scanning it."
+  [context {:keys [table]}]
+  (first (jdbc/rows! context :acquisition
+           "SELECT estimated_size FROM duckdb_tables()
+            WHERE database_name = current_database() AND schema_name = ? AND table_name = ?"
+           table (fn [^ResultSet rs] (.getLong rs 1)))))
+
+(defn- binary-order [column _] (str column " COLLATE C"))
+
 (def engine
   {:provider :duckdb :domain-tag :duckdb/table :label "DuckDB"
    :key-types #{:long :string :boolean :uuid} :logical-type logical-type
    :filter-types #{:long :string :boolean :uuid :double}
    :valid-path? #(not (str/includes? % ";"))
    :profile-defaults {:idle-ms 5000} :valid-profile? #(nat-int? (:idle-ms %))
-   :connect! connect! :disconnect! disconnect! :catalog! catalog! :projection projection :scalar scalar})
+   :connect! connect! :disconnect! disconnect! :catalog! catalog! :projection projection :scalar scalar
+   :row-count! row-count! :binary-order binary-order})

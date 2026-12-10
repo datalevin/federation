@@ -221,3 +221,26 @@
   (is (= [:query-source/invalid :acquisition]
          (error-kind #(source (ds/->dataset {:id [1] :score (dtype/make-container :uint64 (long-array [-1]))})
                               (assoc definition :attributes {:person/score {:column :score :type :long}}))))))
+
+(deftest fuses-patterns-on-one-entity
+  (let [declaration (assoc definition :attributes {:person/name {:column :name :type :string}
+                                                    :person/nick {:column :nick :type :string}
+                                                    :person/age {:column :age :type :long}})
+        provider (source (ds/->dataset {:id [1 2 3 4] :name ["Ada" "Grace" nil "Edsger"]
+                                        :nick ["ada" "Grace" "x" "Edsger"] :age [36 nil 40 72]})
+                         declaration)
+        steps (fn [q & args] (mapcat :steps (:regions (apply d/explain {:run? true} q provider args))))
+        two '[:find ?n ?a :in $s :where [$s ?e :person/name ?n] [$s ?e :person/age ?a]]]
+    (is (= #{["Ada" 36] ["Edsger" 72]} (d/q two provider)))
+    (is (= [#{0 1}] (map :covers (steps two))))
+    (is (= {:rows 4.0 :confidence :high} (select-keys (:estimate (first (steps two))) [:rows :confidence])))
+    (is (= #{["Grace"] ["Edsger"]}
+           (d/q '[:find ?n :in $s :where [$s ?e :person/name ?n] [$s ?e :person/nick ?n]] provider)))
+    (is (= #{[1 "Ada"] [4 "Edsger"]}
+           (d/q '[:find ?id ?n :in $s :where [$s ?e :person/id ?id] [$s ?e :person/name ?n] [$s ?e :person/age _]]
+                provider)))
+    (is (= 9 (count (d/q '[:find ?n ?a :in $s :where [$s _ :person/name ?n] [$s _ :person/age ?a]] provider))))
+    (let [q '[:find ?n ?a :in $s ?id :where [$s ?e :person/id ?id] [$s ?e :person/name ?n] [$s ?e :person/age ?a]]]
+      (is (= #{["Edsger" 72]} (d/q q provider 4)))
+      (is (empty? (d/q q provider 2)))
+      (is (= 1.0 (:rows (:estimate (first (steps q 4)))))))))

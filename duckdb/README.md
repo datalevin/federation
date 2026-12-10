@@ -68,7 +68,12 @@ with a native database, include both in `:in` and bind a common business key.
 - SQL handles column projection, non-null filtering, primary-key equality, and
   equality with a known attribute value of an integer, `VARCHAR`, `BOOLEAN`,
   `UUID`, or `DOUBLE` column. Results still follow Datalevin equality.
-  Datalevin evaluates joins and other query clauses. A dependent lookup issues
+  Patterns on the same entity variable or constant become one SQL row access
+  that reads all their columns. Comparisons with a constant (`<`, `<=`, `>`,
+  `>=`, `=`, `in`) and `like` patterns also filter rows in SQL; ASCII string
+  bounds compare with `COLLATE C`, and `LIKE` follows the column's collation.
+  Datalevin still evaluates every predicate, and evaluates joins and other
+  query clauses. Join planning uses the row count from DuckDB's catalog. A dependent lookup issues
   one prepared query for up to 256 keys. `d/explain` reports the selected access and actual
   cursor work with `{:run? true}`.
 - `:max-row-bytes` defaults to 16 KiB and bounds each selected `VARCHAR` value

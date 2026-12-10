@@ -31,13 +31,36 @@
 (def ^:private context-keys [:control :query-id :spi-version :features :authorization :consistency :limits])
 (def ^:private route-keys [:region-id :source-symbol :scope-id])
 
-(defn- estimate [dependent?]
+(defn- unknown-estimate [dependent?]
   (assoc (zipmap (if dependent?
                   [:startup-ns :per-binding-ns :rows-per-binding :row-bytes :requests-per-open
                    :requests-per-binding :transfer-bytes-per-binding :peak-retained-bytes]
                   [:startup-ns :run-ns :rows :row-bytes :requests-per-open :transfer-bytes :peak-retained-bytes])
                 (repeat nil))
          :confidence :unknown :provenance {:kind :unknown :id nil :observed-at-ms nil :valid-for-ms nil}))
+
+;; Without column statistics, the textbook defaults: an equality keeps a
+;; twentieth of the rows, a range a third, a LIKE a quarter. Correlated
+;; filters are not multiplied; the most selective one bounds the estimate.
+(def ^:private selectivity {:= 0.05 :in 0.05 :< 0.33 :<= 0.33 :> 0.33 :>= 0.33 :like 0.25})
+
+(defn- estimate
+  "Rows an access returns, from the table's row count captured when the
+  session was acquired. A key lookup returns at most one row per key. These
+  numbers only rank plans; they never establish emptiness."
+  [{:keys [kind requires infos prefilters]} {:keys [rows observed-at-ms]}]
+  (let [dependent? (boolean (seq requires))]
+    (if-not (and (number? rows) (not (neg? rows)) observed-at-ms)
+      (unknown-estimate dependent?)
+      (let [rows (double rows)
+            filtered (reduce min 1.0 (concat (keep #(when (:value-filter %) (:= selectivity)) infos)
+                                             (keep #(selectivity (:operator %)) prefilters)))
+            n (if (= :attribute-enumeration kind) (* rows filtered) (min rows 1.0))]
+        (assoc (unknown-estimate dependent?)
+               (if dependent? :rows-per-binding :rows) n
+               :confidence :low
+               :provenance {:kind :statistics :id "sql-table-rows-v1"
+                            :observed-at-ms observed-at-ms :valid-for-ms nil})))))
 
 (defn- descriptor [engine compiled profile]
   (assoc (mapping/compiled-source-info compiled (:compute-context-id profile))
@@ -52,22 +75,19 @@
     (when-not types (fail! :query-source/unsupported :planning))
     (mapv #(hash-map :type % :nullable? false) [(:entity-type types) :keyword (:value-type types)])))
 
-(defn- output-columns [terms columns]
-  (reduce (fn [result [[tag variable] column]]
-            (if (and (= :var tag) (not-any? #(= variable (:variable %)) result))
-              (conj result (assoc column :variable variable))
-              result)) [] (map vector terms columns)))
+(defn- known [request [tag x]]
+  (cond (= :const tag) [x]
+        (and (= :var tag) (contains? (:bindings request) x)) [(get (:bindings request) x)]))
 
 (defn- lookup [request term column kind]
   (let [[tag x] term
-        known? (or (= :const tag) (and (= :var tag) (contains? (:bindings request) x)))
-        known (if (= :const tag) x (get (:bindings request) x))
+        value (known request term)
         input (assoc column :variable x)]
     (cond
-      (and known? (value/matches-type? (:type column) known))
-      {:kind kind :key-value known :requires []}
+      (and value (value/matches-type? (:type column) (first value)))
+      {:kind kind :key-value (first value) :requires []}
 
-      (and (= :var tag) (not known?) (some #{input} (:available-inputs request)))
+      (and (= :var tag) (not value) (some #{input} (:available-inputs request)))
       {:kind kind :requires [input]})))
 
 (defn- value-filter
@@ -75,30 +95,164 @@
   its type selects every row that Datalevin equality would. Collations may
   select more; pattern/match still decides each fact."
   [engine request term column]
-  (let [[tag x] term
-        known? (or (= :const tag) (and (= :var tag) (contains? (:bindings request) x)))
-        known (if (= :const tag) x (get (:bindings request) x))]
-    (when (and known? (contains? (:filter-types engine) (:type column))
-               (value/matches-type? (:type column) known))
-      [known])))
+  (when-let [[x :as value] (known request term)]
+    (when (and (contains? (:filter-types engine) (:type column))
+               (value/matches-type? (:type column) x))
+      value)))
 
-(defn- plans [engine descriptor request clause]
+(defn- clause-info
+  "One covered pattern: its clause, attribute, typed terms, physical column
+  (nil for the identity attribute), and any pushed value equality."
+  [engine descriptor request clause]
   (let [terms (:terms clause)
         attribute (second (nth terms 1))
         columns (pattern-columns descriptor clause)
-        output (output-columns terms columns)
-        identity? (= attribute (get-in descriptor [::accepted :identity :attribute]))
+        accepted (::accepted descriptor)
+        identity? (= attribute (get-in accepted [:identity :attribute]))]
+    (cond-> {:clause clause :attribute attribute :types columns
+             :column (get-in accepted [:attributes attribute :extraction :expression 1])}
+      (not identity?) (merge (when-let [v (value-filter engine request (nth terms 2) (nth columns 2))]
+                               {:value-filter v})))))
+
+(def ^:private comparisons {:< "<" :<= "<=" :> ">" :>= ">=" := "="})
+(def ^:private reversed {:< :> :<= :>= :> :< :>= :<= := := :in :in :like :like})
+
+(defn- like-pattern
+  "A pattern for SQL LIKE ... ESCAPE '!' matching what the native matcher
+  matches: `%`, `_` and `!` escapes carry over, and a trailing unescaped `!`
+  is dropped as the native matcher ignores it. Invalid escapes return nil."
+  [pattern]
+  (when (string? pattern)
+    (let [^String pattern pattern n (.length pattern)]
+      (loop [i 0]
+        (if (= i n)
+          pattern
+          (let [c (.charAt pattern i)]
+            (cond
+              (= c \u0000) nil
+              (= c \!) (if (= (inc i) n)
+                         (.substring pattern 0 i)
+                         (when (#{\! \% \_} (.charAt pattern (inc i))) (recur (+ i 2))))
+              :else (recur (inc i)))))))))
+
+(defn- prefilter
+  "A SQL condition selecting at least the rows whose column value satisfies
+  `value operator x`, as [sql params], or nil when none is established.
+  Core keeps the predicate as a residual, so SQL may select more."
+  [engine requirements column type operator x]
+  (let [c (jdbc/identifier column)
+        equality? #(and (contains? (:filter-types engine) type) (value/matches-type? type %))]
+    (case operator
+      (:< :<= :> :>=)
+      (let [op (comparisons operator)]
+        (cond
+          (and (= :long type) (int? x)) [(str c " " op " ?") [(long x)]]
+          (and (= :double type) (instance? Double x) (not (Double/isNaN x))) [(str c " " op " ?") [x]]
+          ;; Binary order of an ASCII cutoff agrees with Java string order:
+          ;; the first character that differs from the cutoff decides both,
+          ;; and any non-ASCII character sorts after every ASCII one.
+          (and (= :string type) (string? x) (every? #(< 0 (int %) 128) x))
+          (when-let [ordered ((:binary-order engine) c requirements)]
+            [(str ordered " " op " ?") [x]])))
+      := (when (equality? x) [(str c " = ?") [x]])
+      :in (when (and (or (sequential? x) (set? x)) (<= 1 (count x) 256) (every? equality? x))
+            (let [xs (vec (distinct x))]
+              [(str c " IN (" (str/join ", " (repeat (count xs) "?")) ")") xs]))
+      ;; SQLite LIKE also ignores ASCII case, which only selects more rows.
+      :like (when (= :string type)
+              (when-let [p (like-pattern x)] [(str c " LIKE ? ESCAPE '!'") [p]]))
+      nil)))
+
+(defn- prefilters
+  "Predicates on values these clauses project, pushed as SQL superset filters."
+  [engine descriptor request infos]
+  (let [{:keys [requirements]} (::accepted descriptor)
+        primary-key (:primary-key requirements)
+        targets (reduce (fn [m {:keys [clause column types]}]
+                          (let [[tag v] (nth (:terms clause) 2)
+                                column (or column (when (= 1 (count primary-key)) (first primary-key)))]
+                            (if (and (= :var tag) column (not (contains? m v))
+                                     (not (contains? (:bindings request) v)))
+                              (assoc m v [column (:type (nth types 2))])
+                              m)))
+                        {} infos)]
+    (into []
+          (keep (fn [{:keys [id kind operator args semantics-version]}]
+                  (when (and (= :predicate kind) (= 1 semantics-version) (= 2 (count args)))
+                    (let [[a b] args
+                          [[tag v] [ctag x] op] (if (and (= :const (first a)) (= :var (first b)))
+                                                  [b a (reversed operator)] [a b operator])]
+                      (when (and op (= :var tag) (= :const ctag))
+                        (when-let [[column type] (targets v)]
+                          (when-let [[sql params] (prefilter engine requirements column type op x)]
+                            {:id id :operator op :sql sql :params params})))))))
+          (:clauses request))))
+
+(defn- unit-columns
+  "Output columns of the covered clauses, each variable once."
+  [infos]
+  (reduce (fn [result {:keys [clause types]}]
+            (reduce (fn [result [[tag variable] column]]
+                      (if (and (= :var tag) (not-any? #(= variable (:variable %)) result))
+                        (conj result (assoc column :variable variable))
+                        result))
+                    result (map vector (:terms clause) types)))
+          [] infos))
+
+(defn- units
+  "Accessible clause sets: every pattern alone and, when several patterns share
+  an entity variable or constant, those patterns fused into one row access.
+  A table key is unique and non-null and every attribute is one column, so a
+  row carries exactly one value of each attribute and fusing is the join."
+  [patterns]
+  (let [groups (->> patterns
+                    (remove #(= :ignore (ffirst (:terms %))))
+                    (group-by #(first (:terms %)))
+                    vals
+                    (filter #(< 1 (count %)))
+                    (sort-by #(:id (first %))))]
+    {:fused (vec groups) :single (mapv vector patterns)}))
+
+(defn- unit-plans
+  "Alternatives over one clause set: a scan, an entity lookup, and a value
+  lookup on each identity pattern. The first clause anchors the scan."
+  [engine descriptor request clauses]
+  (let [infos (mapv #(clause-info engine descriptor request %) clauses)
+        anchor (first clauses)
+        terms (:terms anchor)
         base (merge (select-keys request (conj route-keys :bindings))
-                    {:clause clause :attribute attribute :columns output
-                     :definition-fingerprint (:definition-fingerprint descriptor)}
-                    (when-let [v (and (not identity?) (value-filter engine request (nth terms 2) (nth columns 2)))]
-                      {:value-filter v}))]
-    (mapv (fn [path]
-            (merge base path {:id (keyword (name (:kind path)) (str (:id clause)))}))
-          (remove nil? [{:kind :attribute-enumeration :requires []}
-                        (lookup request (first terms) (first columns) :entity-lookup)
-                        (when identity?
-                          (lookup request (nth terms 2) (nth columns 2) :value-lookup))]))))
+                    {:infos infos :columns (unit-columns infos)
+                     :prefilters (prefilters engine descriptor request infos)
+                     :definition-fingerprint (:definition-fingerprint descriptor)})
+        suffix (str/join "-" (map :id clauses))]
+    (into []
+          (comp (filter first)
+                (map (fn [[path anchor]]
+                       (merge base path {:anchor anchor
+                                         :id (keyword (name (:kind path)) suffix)}))))
+          (concat [[{:kind :attribute-enumeration :requires []} anchor]
+                   [(lookup request (first terms) (first (pattern-columns descriptor anchor)) :entity-lookup) anchor]]
+                  (for [{:keys [clause column types]} infos
+                        :when (nil? column)]
+                    [(lookup request (nth (:terms clause) 2) (nth types 2) :value-lookup) clause])))))
+
+(defn- plans
+  "Fused alternatives first, then single-pattern ones, within the response
+  cap. A scan of every unit that partitions the patterns stays, so a schedule
+  always exists."
+  [engine descriptor request]
+  (let [patterns (filterv #(= :pattern (:kind %)) (:clauses request))
+        {:keys [fused single]} (units patterns)
+        fused-ids (into #{} (comp cat (map :id)) fused)
+        partition (concat fused (remove #(fused-ids (:id (first %))) single))
+        maximum (get request :max-alternatives 32)
+        _ (when (> (count partition) maximum) (fail! :query-source/limit :planning))
+        all (mapcat #(unit-plans engine descriptor request %) (concat fused single))
+        required (into [] (comp (mapcat #(unit-plans engine descriptor request %))
+                                (filter #(= :attribute-enumeration (:kind %))))
+                       partition)
+        required-ids (set (map :id required))]
+    (into required (comp (remove #(required-ids (:id %))) (take (- maximum (count required)))) all)))
 
 (defn- key-condition [primary-key n]
   (let [one (str/join " AND " (map #(str (jdbc/identifier %) " = ?") primary-key))]
@@ -109,28 +263,38 @@
       :else (str "(" (str/join " OR " (repeat n (str "(" one ")"))) ")"))))
 
 (defn- fields
-  "Selected columns, their logical types, and whether keys are selected."
-  [engine {:keys [accepted]} {:keys [attribute clause]}]
+  "Selected columns, their logical types, whether keys are selected, and the
+  slot each covered clause reads its value from (:key for the identity)."
+  [engine {:keys [accepted]} {:keys [infos]}]
   (let [{:keys [primary-key columns]} (:requirements accepted)
-        attr-column (get-in accepted [:attributes attribute :extraction :expression 1])
         ;; A scan of `[_ attr ?v]` needs neither key columns nor entity refs.
-        key? (or (nil? attr-column) (not= :ignore (ffirst (:terms clause))))
-        names (cond-> (if key? primary-key []) attr-column (conj attr-column))]
-    {:names names :key? key? :attr-column attr-column
+        key? (some (fn [{:keys [clause column]}]
+                     (or (nil? column) (not= :ignore (ffirst (:terms clause))))) infos)
+        attrs (into [] (comp (keep :column) (distinct)) infos)
+        names (into (if key? primary-key []) attrs)
+        offset (count names)
+        slot (zipmap attrs (range (- offset (count attrs)) offset))]
+    {:names names :key? (boolean key?)
+     :slots (mapv #(if-let [c (:column %)] (slot c) :key) infos)
      :types (mapv #((:logical-type engine) (get-in columns [% :sql-type])) names)}))
 
-(defn- query-spec [engine {:keys [accepted] :as view} {:keys [value-filter] :as plan} keys maximum]
+(defn- query-spec [engine {:keys [accepted] :as view} {:keys [infos prefilters] :as plan} keys maximum]
   (let [{:keys [table primary-key]} (:requirements accepted)
-        {:keys [names types key? attr-column]} (fields engine view plan)
-        attr (when attr-column (jdbc/identifier attr-column))
-        conditions (cond-> (if (seq keys) [(key-condition primary-key (count keys))] [])
-                     attr (conj (str attr (if value-filter " = ?" " IS NOT NULL"))))
+        {:keys [names types key? slots]} (fields engine view plan)
+        conditions (concat
+                     (when (seq keys) [[(key-condition primary-key (count keys)) (into [] cat keys)]])
+                     (distinct
+                       (for [{:keys [column value-filter]} infos :when column]
+                         (if value-filter
+                           [(str (jdbc/identifier column) " = ?") value-filter]
+                           [(str (jdbc/identifier column) " IS NOT NULL") []])))
+                     (map (juxt :sql :params) prefilters))
         sql (str "SELECT " (str/join ", " (map #((:projection engine) %1 %2 maximum) names types))
                  " FROM " (jdbc/relation table)
-                 (when (seq conditions) (str " WHERE " (str/join " AND " conditions))))]
-    {:sql sql :parameters (cond-> (into [] cat keys) (and attr value-filter) (into value-filter))
-     :types types :key-count (if key? (count primary-key) 0)
-     :identity? (nil? attr-column) :catalog (select-keys (:requirements accepted) (:catalog-keys engine))}))
+                 (when (seq conditions) (str " WHERE " (str/join " AND " (map first conditions)))))]
+    {:sql sql :parameters (into [] (mapcat second) conditions)
+     :types types :key-count (if key? (count primary-key) 0) :slots slots
+     :catalog (select-keys (:requirements accepted) (:catalog-keys engine))}))
 
 (defn- lookup-key
   "The primary-key tuple a lookup value denotes."
@@ -173,24 +337,28 @@
   (when (:closed? @state) (fail! :query-source/invalid :execution)))
 
 (defn- row-entries
-  "Match one fetched row against its candidate bindings: [[row binding-id] ...]."
+  "Match one fetched row against its candidate bindings: [[row binding-id] ...].
+  Covered clauses join through their shared entity, one after another."
   [{:keys [plan spec routes make-ref]} values]
-  (let [{:keys [key-count identity?]} spec
-        {:keys [attribute clause columns]} plan
-        terms (:terms clause)
-        value-term [(nth terms 2)]
+  (let [{:keys [key-count slots]} spec
+        {:keys [infos columns]} plan
         key (when (pos? (long key-count)) (subvec values 0 key-count))
-        v (if identity? (if (= 1 key-count) (first key) key) (peek values))
+        vs (mapv #(if (= :key %) (if (= 1 key-count) (first key) key) (nth values %)) slots)
         candidates (if-let [^QueryKey$KeyMap index (:index routes)] (.get index key) (:scan routes))
-        entity? (not= :ignore (ffirst terms))
-        built (volatile! nil)]
+        entity? (not= :ignore (ffirst (:terms (:clause (first infos)))))
+        built (volatile! nil)
+        each (fn [bindings f]
+               (reduce (fn [bound i]
+                         (or (f bound (nth infos i) (nth vs i)) (reduced nil)))
+                       bindings (range (count infos))))]
     (into []
           (keep (fn [{:keys [binding-id bindings entity]}]
-                  ;; Test the value before paying for an entity reference.
-                  (when (pattern/match bindings value-term [v])
+                  ;; Test the values before paying for an entity reference.
+                  (when (each bindings (fn [bound info v] (pattern/match bound [(nth (:terms (:clause info)) 2)] [v])))
                     (let [e (when entity?
                               (or entity @built (vreset! built (make-ref key))))]
-                      (when-let [matched (pattern/match bindings terms [e attribute v])]
+                      (when-let [matched (each bindings (fn [bound {:keys [clause attribute]} v]
+                                                          (pattern/match bound (:terms clause) [e attribute v])))]
                         [(mapv #(get matched (:variable %)) columns) binding-id])))))
           candidates)))
 
@@ -353,6 +521,18 @@
                    :make-ref (ref/reference-constructor (get-in accepted [:identity :type]) ref/codec-limits)}])))
         descriptors))
 
+(defn- statistics!
+  "Capture each table's row count for planning, which performs no I/O. An
+  engine without a cheap count leaves estimates unknown."
+  [engine context views]
+  (if-let [row-count! (:row-count! engine)]
+    (let [observed (System/currentTimeMillis)]
+      (update-vals views (fn [{:keys [accepted] :as view}]
+                           (if-some [rows (row-count! context (:requirements accepted))]
+                             (assoc view :statistics {:rows rows :observed-at-ms observed})
+                             view))))
+    views))
+
 (defn- acquire! [engine owner profile request]
   (let [control (:control request)
         descriptors (:source-descriptors request)
@@ -379,7 +559,7 @@
               (fail! :query-source/stale-definition :acquisition))
             (when-let [verify! (:verify! engine)] (verify! context requirements))))
         (jdbc/check! context)
-        (->Session views request context
+        (->Session (statistics! engine context views) request context
                    (merge (select-keys owner [:source-instance-id :compute-context-id])
                           {:spi-version 2 :features #{} :consistency :snapshot :session-id id
                            :data-version id :authorization-token (:provider engine)
@@ -408,7 +588,7 @@
                     (= (:query-id (:request session)) (:query-id request))
                     (= (:scope-id request) (get-in descriptor [:scope :id]))) :planning)
       {:alternatives
-       (mapv (fn [{:keys [id clause requires columns kind] :as plan}]
+       (mapv (fn [{:keys [id anchor infos prefilters requires columns kind] :as plan}]
                (let [handle (Object.)
                      token (spi/reserve! control {:retained-bytes (+ 2048 (* 2 (value/value-charge plan)))})]
                  (try
@@ -416,14 +596,15 @@
                      (swap! state assoc-in [:plans handle] owned)
                      (swap! reservations conj token))
                    (catch Throwable e (spi/release! token) (throw e)))
-                 {:id id :plan handle :covers #{(:id clause)} :prefilters #{}
+                 {:id id :plan handle :covers (into #{} (map (comp :id :clause)) infos)
+                  :prefilters (into #{} (map :id) prefilters)
                   :requires requires :columns columns :scope-id (:scope-id request)
                   :completion :all-bindings :constraints constraints
-                  :access {:kind kind :anchor-clause (:id clause)}
+                  :access {:kind kind :anchor-clause (:id anchor)}
                   :properties {:replay :identical :ordering [] :blocking-state :none}
-                  :estimate (estimate (boolean (seq requires)))
-                  :explain {:label (str (:label engine) " table access")}}))
-             (mapcat #(plans engine descriptor request %) (filter #(= :pattern (:kind %)) (:clauses request))))})))
+                  :estimate (estimate plan (get-in views [(:definition-fingerprint descriptor) :statistics]))
+                  :explain {:label (str (:label engine) (when (< 1 (count infos)) " fused") " table access")}}))
+             (plans engine descriptor request))})))
 
 (defn source
   "Reopen an accepted table mapping without I/O."
