@@ -262,7 +262,7 @@
              (run '[:find ?n :in $s :where [$s ?e :person/name ?n] [$s ?e :person/age ?a] [(> ?a 41)]])))
       (is (= {:result #{["Grace"] ["Édith"]} :prefilters 1 :emitted 2}
              (run '[:find ?n :in $s :where [$s ?e :person/name ?n] [$s ?e :person/age ?a] [(< 41 ?a)]]))))
-    (testing "two projected values, strings, like, in and NaN"
+    (testing "two projected values, strings, like, in and a NaN cell"
       (is (= #{["Ada"] ["Alan"]}
              (:result (run '[:find ?n :in $s :where [$s ?e :person/name ?n] [$s ?e :person/score ?s]
                              [(> ?s 1.0)] [(< ?n "B")]]))))
@@ -272,9 +272,13 @@
              (run '[:find ?n :in $s :where [$s ?e :person/name ?n] [(not-like ?n "A%")] [(not= ?n "Grace")]])))
       (is (= #{[1] [5]}
              (:result (run '[:find ?id :in $s :where [$s ?e :person/id ?id] [(in ?id [1 5 9])]]))))
-      ;; Core's equality holds for NaN, so no row differs from itself.
+      ;; tech.ml.dataset records a NaN double as missing, so Grace has no
+      ;; score fact for any predicate to see.
       (is (= {:result #{} :prefilters 1 :emitted 0}
              (run '[:find ?n :in $s :where [$s ?e :person/name ?n] [$s ?e :person/score ?s] [(not= ?s ?s)]])))
+      (is (= #{["Ada"] ["ada"] ["Édith"] ["Alan"]}
+             (:result (run '[:find ?n :in $s :where [$s ?e :person/name ?n] [$s ?e :person/score ?s]
+                             [(not= ?s ##NaN)]]))))
       (is (= #{["Ada"] ["Grace"] ["ada"] ["Alan"]}
              (:result (run '[:find ?n :in $s :where [$s ?e :person/name ?n] [$s ?e :person/age ?a]
                              [(< ?a ?b)] [(ground 50) ?b]])))))
