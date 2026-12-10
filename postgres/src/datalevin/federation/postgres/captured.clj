@@ -23,15 +23,24 @@
                 (when (term-bound? bindings (nth terms 2))
                   {:attribute (second (second terms)) :term (nth terms 2)})) clauses))))
 
-(defn- row-value [accepted attribute row]
+(defn- row-value-fn
+  "Project one attribute of a captured row, sharing one reference constructor
+  across the rows of a build so references charge only their own storage."
+  [accepted attribute]
   (if (= ::entity attribute)
-    (ref/entity-ref (get-in accepted [:identity :type]) (mapv row (pm/key-columns accepted)))
-    (let [raw (mapv row (pm/attribute-columns accepted attribute))]
-      (when (every? some? raw)
-        (if (some #{::plan/oversized} raw) ::plan/oversized
-          (if-let [type (get-in accepted [:attributes attribute :reference :type])]
-            (ref/entity-ref type raw)
-            (if (= 1 (count raw)) (first raw) raw)))))))
+    (let [make-ref (ref/reference-constructor (get-in accepted [:identity :type]))
+          columns (pm/key-columns accepted)]
+      (fn [row] (make-ref (mapv row columns))))
+    (let [columns (pm/attribute-columns accepted attribute)
+          make-ref (some-> (get-in accepted [:attributes attribute :reference :type])
+                           ref/reference-constructor)]
+      (fn [row]
+        (let [raw (mapv row columns)]
+          (when (every? some? raw)
+            (if (some #{::plan/oversized} raw) ::plan/oversized
+              (if make-ref
+                (make-ref raw)
+                (if (= 1 (count raw)) (first raw) raw)))))))))
 
 (defn- clear! [{:keys [entries equivalent unknown reservations]}]
   (when entries (.clear ^QueryKey$KeyMap entries))
@@ -46,16 +55,20 @@
 (defn- build! [context accepted rows attribute equiv?]
   (let [entries (QueryKey$KeyMap.) equivalent (when equiv? (QueryKey$EquivSet.))
         unknown (ArrayList.) reservations (atom []) headroom (volatile! nil)
-        reserve! #(swap! reservations conj (spi/reserve! (:control context) {:retained-bytes %}))]
+        reserve! #(swap! reservations conj (spi/reserve! (:control context) {:retained-bytes %}))
+        row-value (row-value-fn accepted attribute)]
     (try
       ;; Keep space for an owned output page while admitting this optional
       ;; cache. Release this scratch reservation after the build, not into it.
       (vreset! headroom (spi/reserve! (:control context) {:retained-bytes 1048576}))
-      (reserve! 4096)
+      ;; Includes the shared constructor's type metadata, held once.
+      (reserve! (+ 4096 (* 2 (value/value-charge (if (= ::entity attribute)
+                                                    (get-in accepted [:identity :type])
+                                                    (get-in accepted [:attributes attribute :reference :type]))))))
       (doseq [row rows]
         (jdbc/check! context)
         (swap! (:metrics context) update :read-rows inc)
-        (let [x (row-value accepted attribute row)]
+        (let [x (row-value row)]
           (when (some? x)
             ;; Includes table growth, bucket/row references, key ownership and
             ;; reservation bookkeeping. Captured payloads can be borrowed, but

@@ -367,57 +367,70 @@
               (every? true? (map key-matches? (:elements type) x)))
          (value/matches-type? type x))))
 
+(defn- constructor
+  ;; References from one constructor share its decoded descriptor and type
+  ;; wire. A shared? constructor charges each reference only its own storage:
+  ;; the shared metadata is retained once, by whoever owns the constructor,
+  ;; and charging it per reference would multiply one descriptor by every row.
+  [descriptor limits shared?]
+  (try
+    (let [limits (into {} (limits! limits))
+          _ (preflight! descriptor (budget limits) 0 true)
+          _ (validate-type! descriptor)
+          type-bytes (encode-child (metadata-normalize descriptor)
+                                   (budget limits) 1)
+          type-wire (immutable-bytes type-bytes)
+          inspected (budget limits 1 0)
+          descriptor (decode-child type-bytes inspected 1)
+          types (get-in descriptor [:parameters :key-types])
+          type-nodes @(:nodes inspected)
+          type-depth @(:depth inspected)
+          key-byte-cap (- (:max-bytes limits) 12 (count type-wire))
+          base (if shared?
+                 64
+                 (+' 256 (value/value-charge descriptor)
+                     (value/value-charge type-wire)))]
+      (fn [key]
+        (try
+          (preflight! key (budget limits) 0 true)
+          (ensure! (and (vector? key)
+                        (= (count types) (count key))
+                        (every? true? (map key-matches? types key))))
+          (let [decode? (volatile! false)
+                state (assoc (budget limits type-nodes type-depth)
+                             :decode-key? decode?)
+                key-bytes (encode-child (key-normalize key) state 1)
+                _ (ensure! (<= (alength key-bytes) key-byte-cap))
+                key-wire (immutable-bytes key-bytes)
+                ;; Decoding can expose duplicate collection members, validate
+                ;; number text, and count the contents of nested envelopes.
+                measured (if @decode?
+                           (let [state (budget limits type-nodes type-depth)]
+                             (decode-child key-bytes state 1)
+                             state)
+                           state)
+                retained (+' base (value/value-charge key-wire))]
+            (EntityRef. descriptor type-wire key-wire (long retained)
+                        (long @(:nodes measured)) (long @(:depth measured))))
+          (catch Exception _ (invalid!)))))
+    (catch Exception _ (invalid!))))
+
 (defn reference-constructor
   "Prepare one owned, validated nominal type for repeated key construction.
   The returned function retains immutable type metadata, never previously seen
-  keys or references. Every key still obeys the complete codec/type limits."
+  keys or references. Every key still obeys the complete codec/type limits.
+  Its references share that metadata, so each one's retained charge covers
+  only its own storage; the caller that keeps the constructor, such as a
+  source, accounts for the shared type metadata once."
   ([descriptor] (reference-constructor descriptor codec-limits))
-  ([descriptor limits]
-   (try
-     (let [limits (into {} (limits! limits))
-           _ (preflight! descriptor (budget limits) 0 true)
-           _ (validate-type! descriptor)
-           type-bytes (encode-child (metadata-normalize descriptor)
-                                    (budget limits) 1)
-           type-wire (immutable-bytes type-bytes)
-           inspected (budget limits 1 0)
-           descriptor (decode-child type-bytes inspected 1)
-           types (get-in descriptor [:parameters :key-types])
-           type-nodes @(:nodes inspected)
-           type-depth @(:depth inspected)
-           key-byte-cap (- (:max-bytes limits) 12 (count type-wire))
-           base (+' 256 (value/value-charge descriptor)
-                    (value/value-charge type-wire))]
-       (fn [key]
-         (try
-           (preflight! key (budget limits) 0 true)
-           (ensure! (and (vector? key)
-                         (= (count types) (count key))
-                         (every? true? (map key-matches? types key))))
-           (let [decode? (volatile! false)
-                 state (assoc (budget limits type-nodes type-depth)
-                              :decode-key? decode?)
-                 key-bytes (encode-child (key-normalize key) state 1)
-                 _ (ensure! (<= (alength key-bytes) key-byte-cap))
-                 key-wire (immutable-bytes key-bytes)
-                 ;; Decoding can expose duplicate collection members, validate
-                 ;; number text, and count the contents of nested envelopes.
-                 measured (if @decode?
-                            (let [state (budget limits type-nodes type-depth)]
-                              (decode-child key-bytes state 1)
-                              state)
-                            state)
-                 retained (+' base (value/value-charge key-wire))]
-             (EntityRef. descriptor type-wire key-wire (long retained)
-                         (long @(:nodes measured)) (long @(:depth measured))))
-           (catch Exception _ (invalid!)))))
-     (catch Exception _ (invalid!)))))
+  ([descriptor limits] (constructor descriptor limits true)))
 
 (defn entity-ref
   "Construct an owned reference from a complete type and a non-null key tuple.
-  Mutable key leaves are encoded immediately and never retained or exposed."
+  Mutable key leaves are encoded immediately and never retained or exposed.
+  The reference owns its type metadata, and its retained charge includes it."
   ([descriptor key] (entity-ref descriptor key codec-limits))
-  ([descriptor key limits] ((reference-constructor descriptor limits) key)))
+  ([descriptor key limits] ((constructor descriptor limits false) key)))
 
 (defn key-tuple
   "Return a detached typed key tuple. Mutating returned leaves cannot change x."

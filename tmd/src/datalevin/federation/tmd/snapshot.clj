@@ -148,5 +148,6 @@
                          (when (and (vector? key) (= (count key-types) (count key))
                                     (every? true? (map value/matches-type? key-types key)))
                            (row-of-key key))))
-       :bytes (+ 4096 (* 512 (count columns)) index-bytes)
+       ;; The constructor's type metadata, shared by every reference.
+       :bytes (+ 4096 (* 512 (count columns)) index-bytes (* 2 (value/value-charge (:type identity))))
        :ref-bytes ref-bytes})))

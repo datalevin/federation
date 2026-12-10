@@ -49,6 +49,16 @@
     (is (= "#<EntityRef>" (str x)))
     (is (<= 64 (value/-retained-bytes x)))))
 
+(deftest constructor-references-charge-only-their-own-storage
+  (let [type (type-for [:string :long])
+        shared ((ref/reference-constructor type) ["tenant-a" 7])
+        owned (ref/entity-ref type ["tenant-a" 7])]
+    (is (= shared owned))
+    ;; A constructor's references share its type metadata, so the per-row
+    ;; charge stays far below one copy of that metadata.
+    (is (< (value/-retained-bytes shared) 512 (value/value-charge type)))
+    (is (< (value/value-charge type) (value/-retained-bytes owned)))))
+
 (deftest prepared-reference-constructors-preserve-wire-identity-and-key-ownership
   (let [type (type-for [:bytes :instant]) make-reference (ref/reference-constructor type)
         bytes (byte-array [1 2 3]) date (Date. 42)
