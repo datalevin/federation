@@ -69,6 +69,10 @@ same key and type. A composite key is returned as a tuple in declaration order.
 - Patterns on the same entity variable or constant read one row for all their
   columns instead of joining separate scans. Join planning uses the dataset's
   exact row count.
+- Two-argument predicates over the values a scan or lookup reads (`=`, `not=`,
+  `<`, `<=`, `>`, `>=`, `like`, `not-like`, `in`, `not-in`) are tested on each
+  row, with Datalevin's own predicate functions, before an entity reference or
+  output row is built. Datalevin still applies every predicate to the results.
 - Keep the dataset's backing data and missing-value masks stable and open while
   the source is in use. The application owns the dataset storage. Query limits
   account for adapter state and batches.

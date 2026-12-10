@@ -1,6 +1,7 @@
 (ns datalevin.federation.tmd
   "Columnar tech.ml.dataset snapshots for Datalevin queries."
   (:require [clojure.string :as str]
+            [datalevin.built-ins :as bi]
             [datalevin.federation.mapping :as mapping]
             [datalevin.federation.pattern :as pattern]
             [datalevin.federation.tmd.mapping :as tm :refer [ensure! fail!]]
@@ -26,19 +27,26 @@
                  (repeat nil))
          :confidence :unknown :provenance {:kind :unknown :id nil :observed-at-ms nil :valid-for-ms nil}))
 
+(def ^:private selectivity {:= 0.05 :in 0.05 :< 0.33 :<= 0.33 :> 0.33 :>= 0.33 :like 0.25})
+
 (defn- estimate
   "The dataset's row count is exact. A key lookup returns at most one row; a
-  known non-key value keeps the textbook twentieth of a scan."
-  [{:keys [kind requires clauses bindings]} identity-attribute rows]
+  known non-key value or a prefilter keeps the textbook fraction of a scan:
+  a twentieth for an equality, a third for a range, a quarter for a LIKE.
+  Correlated filters are not multiplied; the most selective one decides."
+  [{:keys [kind requires clauses bindings predicates]} identity-attribute rows]
   (let [dependent? (boolean (seq requires))
-        filtered? (some (fn [{:keys [terms attribute]}]
-                          (let [[tag x] (nth terms 2)]
-                            (and (not= attribute identity-attribute)
-                                 (or (= :const tag) (and (= :var tag) (contains? bindings x))))))
-                        clauses)
+        filtered (reduce min 1.0
+                         (concat (keep (fn [{:keys [terms attribute]}]
+                                         (let [[tag x] (nth terms 2)]
+                                           (when (and (not= attribute identity-attribute)
+                                                      (or (= :const tag) (and (= :var tag) (contains? bindings x))))
+                                             (:= selectivity))))
+                                       clauses)
+                                 (keep #(selectivity (:operator %)) predicates)))
         [n kind confidence] (cond
                               (not= :attribute-enumeration kind) [(min 1.0 (double rows)) :statistics :medium]
-                              filtered? [(* 0.05 (double rows)) :heuristic :low]
+                              (< filtered 1.0) [(* filtered (double rows)) :heuristic :low]
                               :else [(double rows) :exact :high])]
     (assoc (unknown-estimate dependent?)
            (if dependent? :rows-per-binding :rows) n
@@ -68,6 +76,55 @@
                     result (map vector terms types)))
           [] clauses))
 
+(def ^:private predicate-fns
+  "Core's own predicate functions, so a row the adapter drops is one core
+  would drop."
+  {:= bi/= :not= bi/not= :< bi/< :<= bi/<= :> bi/> :>= bi/>=
+   :like bi/like :not-like bi/not-like :in bi/in :not-in bi/not-in})
+
+(defn- unit-predicates
+  "Binary predicates over values the covered clauses project, evaluated on
+  each row before it is emitted. Core keeps them as residuals."
+  [request clauses]
+  (let [values (into #{} (keep (fn [{:keys [terms]}]
+                                 (let [[tag v] (nth terms 2)] (when (= :var tag) v))))
+                     clauses)]
+    (into []
+          (keep (fn [{:keys [id kind operator args semantics-version]}]
+                  (when (and (= :predicate kind) (= 1 semantics-version) (predicate-fns operator)
+                             (= 2 (count args))
+                             (some #(= :var (first %)) args)
+                             (every? (fn [[tag v]] (or (= :const tag) (and (= :var tag) (contains? values v)))) args))
+                    {:id id :operator operator :args args})))
+          (:clauses request))))
+
+(defn- predicate-test
+  "A row test that is false only when core's predicate is falsy. An argument
+  core would reject keeps the row: core may never evaluate the predicate on
+  it, and otherwise reports the error itself."
+  [{:keys [operator args]}]
+  (let [[[ta a] [tb b]] args
+        f (predicate-fns operator)
+        f (cond
+            (and (#{:in :not-in} operator) (= :const tb) (coll? b) (not (map? b)))
+            ;; The set core builds per call, built once.
+            (let [s (set b)] (if (= :in operator) (fn [x _] (s x)) (fn [x _] (not (s x)))))
+
+            (and (#{:like :not-like} operator) (= :const tb))
+            ;; The matcher core looks up per call, compiled once.
+            (if-let [m (try (bi/like-matcher b nil (= :not-like operator)) (catch Exception _ nil))]
+              (fn [x _] (m x))
+              f)
+
+            :else f)
+        arg (fn [tag x] (if (= :const tag) (constantly x) #(get % x)))
+        ga (arg ta a)
+        gb (arg tb b)]
+    (fn [bound]
+      (try (boolean (f (ga bound) (gb bound)))
+           (catch Exception _ true)
+           (catch AssertionError _ true)))))
+
 (defn- lookup
   "A key lookup through the term, when a constant, planning binding, or
   dependent input supplies its value."
@@ -93,7 +150,8 @@
                       patterns)
         anchor (first clauses)
         base (merge (select-keys request (conj route-keys :bindings))
-                    {:clauses clauses :columns (output-columns clauses)})
+                    {:clauses clauses :columns (output-columns clauses)
+                     :predicates (unit-predicates request clauses)})
         suffix (str/join "-" (map :id clauses))]
     (into []
           (comp (filter first)
@@ -156,8 +214,10 @@
 (defn- row-projector
   "Match one row against its candidate bindings, joining the covered clauses
   through their shared entity. A missing value in any clause drops the row."
-  [{:keys [readers read-key make-ref]} identity-attribute {:keys [clauses columns bindings]} check!]
-  (let [readers (mapv #(when-not (= identity-attribute (:attribute %)) (get readers (:attribute %))) clauses)
+  [{:keys [readers read-key make-ref]} identity-attribute {:keys [clauses columns bindings predicates]} check!]
+  (let [tests (mapv predicate-test predicates)
+        passes? (fn [bound] (reduce (fn [_ t] (if (t bound) true (reduced false))) true tests))
+        readers (mapv #(when-not (= identity-attribute (:attribute %)) (get readers (:attribute %))) clauses)
         key? (some #(= identity-attribute (:attribute %)) clauses)
         entity? (not= :ignore (ffirst (:terms (first clauses))))
         scan [(candidate nil bindings nil nil)]
@@ -176,7 +236,8 @@
           (into []
                 (keep (fn [{:keys [binding-id bindings entity]}]
                         ;; Test the values before paying for an entity reference.
-                        (when (each bindings vs (fn [bound {:keys [terms]} v] (pattern/match bound [(nth terms 2)] [v])))
+                        (when (some-> (each bindings vs (fn [bound {:keys [terms]} v] (pattern/match bound [(nth terms 2)] [v])))
+                                      passes?)
                           (let [e (when entity?
                                     (or entity @built (vreset! built (make-ref (or key (read-key row))))))]
                             (when-let [matched (each bindings vs (fn [bound {:keys [terms attribute]} v]
@@ -353,13 +414,14 @@
                     (= (:query-id request) (get-in session [:request :query-id]))
                     (= (:scope-id request) (get-in descriptor [:scope :id]))) :planning)
       {:alternatives
-       (mapv (fn [{:keys [id kind anchor requires columns clauses] :as plan}]
+       (mapv (fn [{:keys [id kind anchor requires columns clauses predicates] :as plan}]
                (let [handle (Object.)
                      reservation (spi/reserve! control {:retained-bytes (+ 2048 (* 2 (value/value-charge plan)))})]
                  (try
                    (swap! state assoc-in [:plans handle] (value/owned-copy plan #(spi/check-active! control)))
                    (swap! reservations conj reservation)
-                   {:id id :plan handle :covers (into #{} (map :id) clauses) :prefilters #{} :requires requires
+                   {:id id :plan handle :covers (into #{} (map :id) clauses)
+                    :prefilters (into #{} (map :id) predicates) :requires requires
                     :columns columns :scope-id (:scope-id request) :completion :all-bindings
                     :constraints constraints :estimate (estimate plan identity-attribute (:rows @(:pinned session)))
                     :access {:kind kind :anchor-clause anchor}

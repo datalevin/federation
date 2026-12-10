@@ -244,3 +244,39 @@
       (is (= #{["Edsger" 72]} (d/q q provider 4)))
       (is (empty? (d/q q provider 2)))
       (is (= 1.0 (:rows (:estimate (first (steps q 4)))))))))
+
+(deftest filters-rows-with-core-predicates
+  (let [declaration (assoc definition :attributes {:person/name {:column :name :type :string}
+                                                    :person/age {:column :age :type :long}
+                                                    :person/score {:column :score :type :double}})
+        provider (source (ds/->dataset {:id [1 2 3 4 5] :name ["Ada" "Grace" "ada" "Édith" "Alan"]
+                                        :age [36 45 40 72 41] :score [1.5 ##NaN 3.0 -1.0 2.5]})
+                         declaration)
+        run (fn [q & args]
+              (let [explained (apply d/explain {:run? true} q provider args)]
+                {:result (apply d/q q provider args)
+                 :prefilters (count (mapcat :prefilters (mapcat :steps (:regions explained))))
+                 :emitted (reduce + (map #(get-in % [:metrics :rows]) (:cursors explained)))}))]
+    (testing "comparisons, in either argument order"
+      (is (= {:result #{["Grace"] ["Édith"]} :prefilters 1 :emitted 2}
+             (run '[:find ?n :in $s :where [$s ?e :person/name ?n] [$s ?e :person/age ?a] [(> ?a 41)]])))
+      (is (= {:result #{["Grace"] ["Édith"]} :prefilters 1 :emitted 2}
+             (run '[:find ?n :in $s :where [$s ?e :person/name ?n] [$s ?e :person/age ?a] [(< 41 ?a)]]))))
+    (testing "two projected values, strings, like, in and NaN"
+      (is (= #{["Ada"] ["Alan"]}
+             (:result (run '[:find ?n :in $s :where [$s ?e :person/name ?n] [$s ?e :person/score ?s]
+                             [(> ?s 1.0)] [(< ?n "B")]]))))
+      (is (= {:result #{["Ada"] ["Alan"]} :prefilters 1 :emitted 2}
+             (run '[:find ?n :in $s :where [$s ?e :person/name ?n] [(like ?n "A%")]])))
+      (is (= {:result #{["ada"] ["Édith"]} :prefilters 2 :emitted 2}
+             (run '[:find ?n :in $s :where [$s ?e :person/name ?n] [(not-like ?n "A%")] [(not= ?n "Grace")]])))
+      (is (= #{[1] [5]}
+             (:result (run '[:find ?id :in $s :where [$s ?e :person/id ?id] [(in ?id [1 5 9])]]))))
+      ;; Core's equality holds for NaN, so no row differs from itself.
+      (is (= {:result #{} :prefilters 1 :emitted 0}
+             (run '[:find ?n :in $s :where [$s ?e :person/name ?n] [$s ?e :person/score ?s] [(not= ?s ?s)]])))
+      (is (= #{["Ada"] ["Grace"] ["ada"] ["Alan"]}
+             (:result (run '[:find ?n :in $s :where [$s ?e :person/name ?n] [$s ?e :person/age ?a]
+                             [(< ?a ?b)] [(ground 50) ?b]])))))
+    (testing "a predicate core rejects still reaches core"
+      (is (thrown? Exception (d/q '[:find ?n :in $s :where [$s ?e :person/name ?n] [(in ?n "Ada")]] provider))))))
