@@ -7,6 +7,7 @@
             [datalevin.federation.pattern :as pattern]
             [datalevin.federation.sql.jdbc :as jdbc :refer [ensure! fail!]]
             [datalevin.federation.sql.mapping :as sm]
+            [datalevin.federation.sql.relational :as rel]
             [datalevin.query.source :as spi]
             [datalevin.query.source.value :as value])
   (:import [java.lang AutoCloseable]
@@ -117,24 +118,6 @@
 (def ^:private comparisons {:< "<" :<= "<=" :> ">" :>= ">=" := "="})
 (def ^:private reversed {:< :> :<= :>= :> :< :>= :<= := := :in :in :like :like})
 
-(defn- like-pattern
-  "A pattern for SQL LIKE ... ESCAPE '!' matching what the native matcher
-  matches: `%`, `_` and `!` escapes carry over, and a trailing unescaped `!`
-  is dropped as the native matcher ignores it. Invalid escapes return nil."
-  [pattern]
-  (when (string? pattern)
-    (let [^String pattern pattern n (.length pattern)]
-      (loop [i 0]
-        (if (= i n)
-          pattern
-          (let [c (.charAt pattern i)]
-            (cond
-              (= c \u0000) nil
-              (= c \!) (if (= (inc i) n)
-                         (.substring pattern 0 i)
-                         (when (#{\! \% \_} (.charAt pattern (inc i))) (recur (+ i 2))))
-              :else (recur (inc i)))))))))
-
 (defn- prefilter
   "A SQL condition selecting at least the rows whose column value satisfies
   `value operator x`, as [sql params], or nil when none is established.
@@ -147,7 +130,13 @@
       (let [op (comparisons operator)]
         (cond
           (and (= :long type) (int? x)) [(str c " " op " ?") [(long x)]]
-          (and (= :double type) (instance? Double x) (not (Double/isNaN x))) [(str c " " op " ?") [x]]
+          ;; Core compares by `compare`, under which NaN equals every number:
+          ;; it satisfies <= and >=. SQL sorts NaN last, so >= keeps it and
+          ;; <= must add it back. An engine without :nan cannot store NaN.
+          (and (= :double type) (instance? Double x) (not (Double/isNaN x)))
+          (if-let [nan (and (= :<= operator) (:nan engine))]
+            [(str "(" c " <= ? OR " (nan c) ")") [x]]
+            [(str c " " op " ?") [x]])
           ;; Binary order of an ASCII cutoff agrees with Java string order:
           ;; the first character that differs from the cutoff decides both,
           ;; and any non-ASCII character sorts after every ASCII one.
@@ -160,7 +149,7 @@
               [(str c " IN (" (str/join ", " (repeat (count xs) "?")) ")") xs]))
       ;; SQLite LIKE also ignores ASCII case, which only selects more rows.
       :like (when (= :string type)
-              (when-let [p (like-pattern x)] [(str c " LIKE ? ESCAPE '!'") [p]]))
+              (when-let [p (rel/like-pattern x)] [(str c " LIKE ? ESCAPE '!'") [p]]))
       nil)))
 
 (defn- prefilters
@@ -452,6 +441,99 @@
         (on-close)))
     nil))
 
+(defn- relational-row!
+  "The next decoded row, kept pending until a batch takes it."
+  [{:keys [context opened read-row state metrics]}]
+  (or (:pending @state)
+      (when-not (:exhausted? @state)
+        (when (zero? (bit-and (long (:read-rows @metrics)) 255)) (active! context state))
+        (let [^ResultSet result (:result opened)]
+          (if (.next result)
+            (let [row (read-row result)]
+              (swap! metrics update :read-rows inc)
+              (swap! state assoc :pending row)
+              row)
+            (do (swap! state assoc :exhausted? true) nil))))))
+
+(defn- relational-fetch! [{:keys [context columns state metrics window] :as cursor} max-rows max-bytes]
+  (active! context state)
+  (let [first-row (relational-row! cursor)
+        first-bytes (long (spi/batch-charge-bytes columns (if first-row [first-row] [])))
+        _ (when (> first-bytes (long max-bytes))
+            (throw (ex-info "SQL batch exceeds its byte budget"
+                            {:error :query-source/limit :phase :batch :category :batch-bytes
+                             :maximum max-bytes :attempted first-bytes})))
+        window (if first-row (max first-bytes (min (long max-bytes) (long window))) first-bytes)
+        reservation (when (pos? first-bytes)
+                      (spi/reserve! (:control context) {:retained-bytes window :in-flight-batches 1}))]
+    (try
+      ;; A batch charges its fixed overhead, even when empty, plus its rows.
+      (let [[rows bytes]
+            (loop [rows [] bytes first-bytes]
+              (if (= (count rows) max-rows)
+                [rows bytes]
+                (if-let [row (relational-row! cursor)]
+                  (let [candidate (if (empty? rows) first-bytes
+                                      (+ bytes (- (value/value-charge [row]) empty-vector-bytes)))]
+                    (if (> candidate window)
+                      [rows bytes]
+                      (do (swap! state dissoc :pending)
+                          (recur (conj rows row) (long candidate)))))
+                  [rows bytes])))
+            {:keys [exhausted? pending]} @state]
+        (active! context state)
+        (swap! metrics #(-> % (update :batches inc) (update :rows + (count rows))
+                            (update :charged-bytes + bytes)))
+        {:columns columns :rows rows :row-count (count rows) :byte-count bytes
+         :reservation reservation :exhausted? (boolean (and exhausted? (nil? pending)))})
+      (catch Throwable e (when reservation (spi/release! reservation)) (throw e)))))
+
+(defrecord RelationalCursor [context opened columns read-row window state metrics reservation on-close]
+  spi/IQuerySourceCursor
+  (-next-batch! [this {:keys [control max-rows max-bytes]}]
+    (ensure! (and (identical? (:control context) control) (pos-int? max-rows) (pos-int? max-bytes)) :fetch)
+    (let [started (System/nanoTime)]
+      (try (jdbc/call! context :fetch #(relational-fetch! this max-rows max-bytes))
+           (finally (swap! metrics update :elapsed-ns + (- (System/nanoTime) started))))))
+  (-cursor-metrics [_] @metrics)
+  (-close-cursor! [_]
+    (let [[before _] (swap-vals! state (constantly {:closed? true}))]
+      (when-not (:closed? before)
+        (jdbc/close-result! (:active context) opened)
+        (spi/release! reservation)
+        (on-close)))
+    nil))
+
+(defn- open-relational! [{:keys [context state views request]} open]
+  (active! context state)
+  (let [{:keys [plan columns]} open
+        control (:control context)
+        engine (:engine context)
+        maximum (long (get-in context [:profile :max-row-bytes]))]
+    ;; The plan names its tables by definition; this session's views hold
+    ;; the same definitions under the acquired snapshot.
+    (ensure! (and (= "relational" (:alternative-id open)) (map? plan) (vector? columns)
+                  (string? (:sql plan)) (vector? (:params plan)) (vector? (:layout plan))
+                  (= (count columns) (count (:layout plan)))
+                  (seq (:fingerprints plan)) (every? #(contains? views %) (:fingerprints plan))
+                  (= (select-keys open context-keys) (select-keys request context-keys))
+                  (not (contains? open :bindings)) (nil? (:cursor @state))) :open)
+    (let [strings (count (filter #{:string} (mapcat :types (:layout plan))))
+          token (spi/reserve! control {:retained-bytes (+ 4096 (* 4 maximum strings) (* 64 (count columns))
+                                                         (* 3 (value/value-charge plan)))})]
+      (try
+        (let [metrics (atom {:batches 0 :rows 0 :charged-bytes 0 :read-rows 0 :read-bytes nil
+                             :external-requests 1 :elapsed-ns 0})
+              read-row (rel/row-reader engine plan)
+              opened (jdbc/execute! context :open (:sql plan) (:params plan))]
+          (try
+            (let [cursor (->RelationalCursor context opened columns read-row (window-cap request) (atom {})
+                                             metrics token #(swap! state dissoc :cursor))]
+              (swap! state assoc :cursor cursor)
+              cursor)
+            (catch Throwable e (jdbc/close-result! (:active context) opened) (throw e))))
+        (catch Throwable e (spi/release! token) (throw e))))))
+
 (defn- open-cursor! [{:keys [context state views request]} open]
   (active! context state)
   (let [control (:control context)
@@ -500,6 +582,8 @@
   spi/IQuerySourceSession
   (-session-info [_] info)
   (-open-cursor [this open] (open-cursor! this open))
+  spi/IRelationalQuerySession
+  (-open-relational-cursor [this open] (open-relational! this open))
   (-cancel-session! [_ _] (jdbc/interrupt! (:active context)) nil)
   (-close-session! [_]
     (let [[before _] (swap-vals! state (constantly {:closed? true}))]
@@ -577,6 +661,11 @@
         (throw e)))))
 
 (defrecord SQLSource [engine descriptor profile]
+  spi/IRelationalQuerySource
+  (-plan-relational [_ request]
+    ;; Pure: the plan is compiled from the accepted mappings alone.
+    (when-let [plan (rel/compile-query engine descriptor request (:max-row-bytes profile))]
+      {:plan plan :columns (:columns request)}))
   spi/IQuerySource
   (-source-info [_] descriptor)
   (-open-session [_ request] (acquire! engine descriptor profile request))

@@ -155,6 +155,10 @@
 
 (defn- binary-order [column _] (str column " COLLATE C"))
 
+(def ^:private relational
+  {:text #(str % " COLLATE C")
+   :bytes #(str "octet_length(encode(" % "))")})
+
 (def engine
   {:provider :duckdb :domain-tag :duckdb/table :label "DuckDB"
    :key-types #{:long :string :boolean :uuid} :logical-type logical-type
@@ -162,4 +166,4 @@
    :valid-path? #(not (str/includes? % ";"))
    :profile-defaults {:idle-ms 5000} :valid-profile? #(nat-int? (:idle-ms %))
    :connect! connect! :disconnect! disconnect! :catalog! catalog! :projection projection :scalar scalar
-   :row-count! row-count! :binary-order binary-order})
+   :row-count! row-count! :binary-order binary-order :nan #(str "isnan(" % ")") :relational relational})

@@ -4,6 +4,7 @@
             [datalevin.core :as d]
             [datalevin.federation.duckdb :as duckdb]
             [datalevin.federation.duckdb.jdbc :as transport]
+            [datalevin.federation.sql :as sql]
             [datalevin.federation.sql.jdbc :as jdbc]
             [datalevin.federation.entity-ref :as ref]
             [datalevin.util :as u])
@@ -215,9 +216,10 @@
     (is (= #{"apple" "Banana" "APPLE pie" "éclair" "b"} (words '(> ?n 0))) "a null attribute removes its row")
     (is (= #{"APPLE pie" "éclair" "b"} (words '(> ?n 3))))
     (is (= 3 (read-rows (q '(> ?n 3)) source)))
-    (testing "NaN sorts above every double in DuckDB; core removes it"
+    (testing "NaN sorts above every double in DuckDB; core decides each row"
       (is (= #{"APPLE pie" "éclair"} (words '(> ?x 3.0))))
-      (is (= #{"apple" "Banana"} (words '(< ?x 2.0)))))
+      (is (= #{"apple" "Banana"} (words '(< ?x 2.0))))
+      (is (= #{"apple" "Banana" "b"} (words '(<= ?x 2.0))) "core's compare equates NaN with every number"))
     (testing "an ASCII cutoff uses binary order despite the column's collation"
       (is (= #{"apple" "Banana" "APPLE pie"} (words '(< ?w "b"))))
       (is (= 3 (read-rows (q '(< ?w "b")) source))))
@@ -225,3 +227,73 @@
       (is (= #{"apple"} (words '(like ?w "app%"))))
       (is (= 2 (read-rows (q '(like ?w "app%")) source))))
     (is (= 6.0 (get-in (first (steps '[:find ?w :in $s :where [$s ?e :word/w ?w]] source)) [:estimate :rows])))))
+
+(defn- delegated? [q & sources]
+  (boolean (some #(= :relational-v1 (:policy %)) (:regions (apply d/explain {:run? false} q sources)))))
+
+(deftest delegates-joins-and-aggregates-with-core-semantics
+  (sql! "CREATE TABLE people (id BIGINT PRIMARY KEY, name VARCHAR COLLATE NOCASE, team BIGINT, age BIGINT,
+                              pay DECIMAL(10,2), score DOUBLE)"
+        "INSERT INTO people VALUES (1, 'Ada', 7, 36, 12.50, 0.0), (2, 'ada', 7, 36, 12.50, -0.0),
+                                   (3, 'Grace', 8, 45, 40.00, 'NaN'), (4, 'éclair', 8, NULL, 6.25, 1.5),
+                                   (5, NULL, 9, 20, NULL, 2.5), (6, 'Bob', 7, 0, 1.00, 'NaN')"
+        "CREATE TABLE crews (id BIGINT PRIMARY KEY, label VARCHAR, lead BIGINT)"
+        "INSERT INTO crews VALUES (7, 'Research', 1), (8, 'Operations', 3), (10, 'Empty', NULL)")
+  (let [people (accept ["main" "people"] :test/people :person/id
+                       {:person/name "name" :person/team "team" :person/age "age" :person/pay "pay"
+                        :person/score "score"})
+        crews (accept ["main" "crews"] :test/crews :crew/id {:crew/label "label" :crew/lead "lead"})
+        p (duckdb/source people *profile*)
+        c (duckdb/source crews *profile*)
+        ;; The same engine without delegation answers through fact access.
+        core (dissoc transport/engine :relational)
+        p0 (sql/source core people *profile*)
+        c0 (sql/source core crews *profile*)
+        same (fn [q delegate?]
+               (let [args (if (some #{'$c} (flatten (seq q))) [[p c] [p0 c0]] [[p] [p0]])
+                     [sources baseline] args]
+                 (is (= (set (apply d/q q baseline)) (set (apply d/q q sources))) (pr-str q))
+                 (is (= delegate? (apply delegated? q sources)) (pr-str q))
+                 (is (not (apply delegated? q baseline)))))]
+    (testing "joins across tables of one file, and binary string equality"
+      (same '[:find ?name ?label :in $p $c :where [$p ?e :person/name ?name] [$p ?e :person/team ?t]
+              [$c ?crew :crew/id ?t] [$c ?crew :crew/label ?label]] true)
+      (same '[:find ?a ?b :in $p :where [$p ?x :person/name ?n] [$p ?y :person/name ?n]
+              [$p ?x :person/id ?a] [$p ?y :person/id ?b]] true)
+      (same '[:find ?label ?name :in $p $c :where [$c ?crew :crew/lead ?l] [$p ?e :person/id ?l]
+              [$p ?e :person/name ?name] [$c ?crew :crew/label ?label]] true))
+    (testing "aggregates count distinct witnesses of find and with variables"
+      (same '[:find ?t (count ?age) :in $p :where [$p ?e :person/team ?t] [$p ?e :person/age ?age]] true)
+      (same '[:find ?t (count ?age) :with ?e :in $p :where [$p ?e :person/team ?t] [$p ?e :person/age ?age]] true)
+      (same '[:find ?t (count-distinct ?n) :in $p :where [$p ?e :person/team ?t] [$p ?e :person/name ?n]] true)
+      (same '[:find ?t (sum ?pay) (min ?pay) (max ?age) :with ?e :in $p
+              :where [$p ?e :person/team ?t] [$p ?e :person/pay ?pay] [$p ?e :person/age ?age]] true)
+      (same '[:find (sum ?age) :with ?e :in $p :where [$p ?e :person/age ?age] [(>= ?age 0)]] true)
+      (same '[:find (count ?e) :in $p :where [$p ?e :person/team 99]] true)
+      (same '[:find ?label (count ?e) :in $p $c :where [$p ?e :person/team ?t] [$c ?crew :crew/id ?t]
+              [$c ?crew :crew/label ?label]] true))
+    ;; Core keeps star queries without aggregates on its fused scan.
+    (testing "predicates keep Datalevin's comparison and matching rules"
+      (same '[:find ?n (count ?e) :in $p :where [$p ?e :person/name ?n] [$p ?e :person/team ?t] [(< ?n "b")]] true)
+      (same '[:find ?n (count ?e) :in $p :where [$p ?e :person/name ?n] [$p ?e :person/team ?t] [(like ?n "a%")]] true)
+      (same '[:find ?n (count ?e) :in $p :where [$p ?e :person/name ?n] [$p ?e :person/team ?t] [(not= ?n "Ada")]] true)
+      (same '[:find ?n (count ?e) :in $p :where [$p ?e :person/name ?n] [$p ?e :person/team ?t] [(= ?n "ada")]] true)
+      (same '[:find ?n (count ?e) :in $p :where [$p ?e :person/name ?n] [$p ?e :person/team ?t] [(in ?t [7 9])]] true)
+      (same '[:find ?n (count ?e) :in $p :where [$p ?e :person/name ?n] [$p ?e :person/pay ?pay] [(> ?pay 10)]] true)
+      (testing "NaN satisfies <= and >= under compare"
+        (same '[:find ?n (count ?e) :in $p :where [$p ?e :person/name ?n] [$p ?e :person/score ?s] [(<= ?s 1.5)]] true)
+        (same '[:find ?n (count ?e) :in $p :where [$p ?e :person/name ?n] [$p ?e :person/score ?s] [(> ?s 0)]] true)))
+    (testing "floating values and unsupported operators stay in core"
+      (same '[:find ?t (count ?s) :in $p :where [$p ?e :person/score ?s] [$p ?e :person/team ?t]] false)
+      (same '[:find (count-distinct ?s) :in $p :where [$p ?e :person/score ?s] [$p ?e :person/team ?t]] false)
+      (same '[:find ?n (count ?e) :in $p :where [$p ?e :person/name ?n] [$p ?e :person/score 0.0]] false)
+      (same '[:find (sum ?age) :in $p :where [$p ?e :person/age ?age] [$p ?e :person/team ?t]] false)
+      (same '[:find ?n (count ?e) :in $p :where [$p ?e :person/name ?n] [$p ?e :person/team ?t] [(< ?n "é")]] false))
+    (testing "entity outputs decode to references"
+      (let [[[e]] (vec (d/q '[:find ?e :in $p :where [$p ?e :person/name "Grace"] [$p ?e :person/team ?t]] p))]
+        (is (= [3] (ref/key-tuple e)))))
+    (testing "oversized returned text fails rather than truncating"
+      (let [small (duckdb/source people (assoc *profile* :max-row-bytes 2))]
+        (is (= :query-source/limit
+               (category #(d/q '[:find ?n ?t :in $p :where [$p ?e :person/name ?n] [$p ?e :person/team ?t]]
+                               small))))))))
