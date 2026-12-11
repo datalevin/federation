@@ -166,4 +166,4 @@
    :valid-path? #(not (str/includes? % ";"))
    :profile-defaults {:idle-ms 5000} :valid-profile? #(nat-int? (:idle-ms %))
    :connect! connect! :disconnect! disconnect! :catalog! catalog! :projection projection :scalar scalar
-   :row-count! row-count! :binary-order binary-order :nan #(str "isnan(" % ")") :relational relational})
+   :row-count! row-count! :binary-order binary-order :key-set-join? true :nan #(str "isnan(" % ")") :relational relational})

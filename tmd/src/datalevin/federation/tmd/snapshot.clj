@@ -9,7 +9,8 @@
            [java.util Arrays Date UUID]
            [datalevin.federation.entity_ref EntityRef]
            [datalevin.utl QueryKey$KeyMap]
-           [org.eclipse.collections.impl.map.mutable.primitive LongIntHashMap]
+           [org.eclipse.collections.impl.list.mutable.primitive IntArrayList]
+           [org.eclipse.collections.impl.map.mutable.primitive LongIntHashMap LongObjectHashMap]
            [org.roaringbitmap RoaringBitmap]
            [tech.v3.dataset Text]
            [tech.v3.datatype Buffer]))
@@ -67,6 +68,39 @@
     :bigdec (fn [^BigDecimal x] (count (str (.unscaledValue x))))
     (fn [_] 0)))
 
+(def indexable-types
+  "Value types whose query-key equality is the equivalence constants use, so
+  an index on them finds every row a pattern matches."
+  #{:long :string :keyword :boolean :uuid})
+
+(defn- build-index
+  "Rows by value for one column: {:rows-of (fn [v] IntArrayList-or-nil)
+  :bytes n}, the lists in ascending row order.
+  Checks cancellation every 4096 rows."
+  [read type n check!]
+  (let [long? (= :long type)
+        ^LongObjectHashMap longs (when long? (LongObjectHashMap.))
+        ^QueryKey$KeyMap values (when-not long? (QueryKey$KeyMap.))
+        key-bytes (volatile! 0)]
+    (dotimes [row n]
+      (when (zero? (bit-and row 4095)) (check!))
+      (when-some [v (read row nil)]
+        (let [^IntArrayList rows (if long?
+                                   (or (.get longs (long v))
+                                       (let [l (IntArrayList.)] (.put longs (long v) l) l))
+                                   (or (.get values v)
+                                       (let [l (IntArrayList.)]
+                                         (.put values v l)
+                                         (vswap! key-bytes + (long (value/value-charge v)))
+                                         l)))]
+          (.add rows (int row)))))
+    (let [lists (if long? (.values longs) (.values values))]
+      (doseq [^IntArrayList l lists] (.trimToSize l))
+      {:rows-of (if long?
+                  (fn [v] (.get longs (long v)))
+                  (fn [v] (.get values v)))
+       :bytes (+ 256 (* 4 (long n)) (* 80 (count lists)) (long @key-bytes))})))
+
 (defn capture! [dataset {:keys [identity attributes requirements]}]
   (ensure! (ds/dataset? dataset) :acquisition)
   (let [n (ds/row-count dataset)
@@ -81,6 +115,19 @@
                                [attribute (get columns {:column (get-in body [:extraction :expression 1])
                                                         :type (:type body)})])) attributes)
           make-ref (ref/reference-constructor (:type identity))
+          ;; Value indexes are built on first use, one at a time per column.
+          indexes (atom {})
+          locks (into {} (keep (fn [[attribute body]]
+                                (when (indexable-types (:type body)) [attribute (Object.)])))
+                      attributes)
+          index! (fn [attribute check!]
+                   (or (get @indexes attribute)
+                       (locking (locks attribute)
+                         (or (get @indexes attribute)
+                             (let [index (build-index (readers attribute) (get-in attributes [attribute :type])
+                                                      n check!)]
+                               (swap! indexes assoc attribute index)
+                               index)))))
           checked-ref (fn [key]
                         (try (make-ref key)
                              (catch clojure.lang.ExceptionInfo _ (ensure! false :identity))))
@@ -141,6 +188,8 @@
                            (when-not (neg? row) row)))
                        (fn [key] (some-> (.get entities (index-key key)) long)))]
       {:rows n :version (UUID/randomUUID) :read-key read-key :readers readers :make-ref make-ref
+       :indexed? (fn [attribute] (contains? locks attribute))
+       :index! index!
        :row-of-ref (fn [entity] (when (ours? entity) (row-of-key (ref/key-tuple entity))))
        ;; The identity value is the key, or the key tuple for a composite key.
        :row-of-value (fn [v]

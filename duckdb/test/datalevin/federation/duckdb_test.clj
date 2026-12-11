@@ -297,3 +297,35 @@
         (is (= :query-source/limit
                (category #(d/q '[:find ?n ?t :in $p :where [$p ?e :person/name ?n] [$p ?e :person/team ?t]]
                                small))))))))
+
+(deftest key-batches-return-each-row-once-per-exact-key
+  ;; A NOCASE key matches 'ADA' to row 'ada' and a repeated key twice; the
+  ;; semi-join returns the row once and only exact keys receive it.
+  (sql! "CREATE TABLE names (id VARCHAR COLLATE NOCASE PRIMARY KEY, v INTEGER)"
+        "INSERT INTO names VALUES ('ada', 1), ('bob', 2), ('cy', 3)")
+  (let [source (duckdb/source (accept ["main" "names"] :test/names :name/id {:name/v "v"}) *profile*)
+        conn (d/create-conn nil {:want/name {:db/valueType :db.type/string}} {:kv-opts {:inmemory? true}})
+        q '[:find ?w ?v :in $ $s :where [?w :want/name ?k] [$s ?e :name/id ?k] [$s ?e :name/v ?v]]]
+    (try
+      (d/transact! conn [{:db/id -1 :want/name "ada"} {:db/id -2 :want/name "ADA"}
+                         {:db/id -3 :want/name "ada"} {:db/id -4 :want/name "bob"}])
+      (let [ids (into {} (d/q '[:find ?n ?w :where [?w :want/name ?n]] @conn))
+            result (d/q q @conn source)]
+        (is (= 3 (count result)))
+        (is (= #{1 2} (set (map second result))))
+        (is (not-any? #(= (ids "ADA") (first %)) result))
+        (is (some #(seq (:requires %)) (steps q @conn source))))
+      (finally (d/close conn)))))
+
+(deftest composite-key-batches-match-through-a-semi-join
+  (sql! "CREATE TABLE pairs (a BIGINT, b VARCHAR COLLATE NOCASE, v INTEGER, PRIMARY KEY (a, b))"
+        "INSERT INTO pairs VALUES (1, 'x', 10), (1, 'y', 11), (2, 'x', 20)")
+  (let [condition (#'sql/key-condition transport/engine ["a" "b"] 4)
+        keys [[1 "x"] [1 "X"] [1 "x"] [2 "z"]]]
+    (is (re-find #"IN \(SELECT \* FROM \(VALUES" condition))
+    (with-open [conn (DriverManager/getConnection (str "jdbc:duckdb:" (:path *profile*)))
+                statement (.prepareStatement conn (str "SELECT v FROM pairs WHERE " condition))]
+      (doseq [[i x] (map-indexed vector (into [] cat keys))] (.setObject statement (int (inc i)) x))
+      (with-open [rs (.executeQuery statement)]
+        ;; Each matching row once, despite the repeated and case-folded keys.
+        (is (= [10] (loop [out []] (if (.next rs) (recur (conj out (.getInt rs 1))) out))))))))

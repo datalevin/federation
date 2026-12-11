@@ -8,7 +8,8 @@
             [datalevin.federation.tmd.snapshot :as snapshot]
             [datalevin.query.source :as spi]
             [datalevin.query.source.value :as value])
-  (:import [java.util UUID]))
+  (:import [java.util UUID]
+           [org.eclipse.collections.impl.list.mutable.primitive IntArrayList]))
 
 (def accept-mapping
   "Accept a declared dataset key and column mappings without reading data."
@@ -35,6 +36,7 @@
   a twentieth for an equality, a third for a range, a quarter for a LIKE.
   Correlated filters are not multiplied; the most selective one decides."
   [{:keys [kind requires clauses bindings predicates]} identity-attribute rows]
+  ;; An index lookup finds the rows of one value: a twentieth, as a filter.
   (let [dependent? (boolean (seq requires))
         filtered (reduce min 1.0
                          (concat (keep (fn [{:keys [terms attribute]}]
@@ -45,6 +47,7 @@
                                        clauses)
                                  (keep #(selectivity (:operator %)) predicates)))
         [n kind confidence] (cond
+                              (= :index-lookup kind) [(* filtered (double rows)) :heuristic :low]
                               (not= :attribute-enumeration kind) [(min 1.0 (double rows)) :statistics :medium]
                               (< filtered 1.0) [(* filtered (double rows)) :heuristic :low]
                               :else [(double rows) :exact :high])]
@@ -154,9 +157,10 @@
       {:kind kind :requires [input]})))
 
 (defn- unit-plans
-  "Alternatives over one clause set: a scan, an entity lookup, and a value
-  lookup on each identity pattern. The first clause anchors the scan."
-  [descriptor identity-attribute request patterns]
+  "Alternatives over one clause set: a scan, an entity lookup, a value lookup
+  on each identity pattern, and an index lookup on each other pattern of an
+  indexable type. The first clause anchors the scan."
+  [descriptor identity-attribute indexed? request patterns]
   (let [clauses (mapv (fn [{:keys [id terms]}]
                         (let [attribute (second (nth terms 1))]
                           {:id id :terms terms :attribute attribute :types (term-columns descriptor attribute)}))
@@ -170,12 +174,16 @@
           (comp (filter first)
                 (map (fn [[path {:keys [id terms]}]]
                        (merge base path {:anchor id :terms terms
-                                         :id (keyword (str "dataset-" (name (:kind path))) suffix)}))))
+                                         :id (keyword (str "dataset-" (name (:kind path))
+                                                           (when (= :index-lookup (:kind path)) (str "-" id)))
+                                                      suffix)}))))
           (concat [[{:kind :attribute-enumeration :requires []} anchor]
                    [(lookup request (first (:terms anchor)) (first (:types anchor)) :entity-lookup) anchor]]
                   (for [{:keys [terms types attribute] :as clause} clauses
-                        :when (= attribute identity-attribute)]
-                    [(lookup request (nth terms 2) (nth types 2) :value-lookup) clause])))))
+                        :when (or (= attribute identity-attribute) (indexed? attribute))]
+                    [(lookup request (nth terms 2) (nth types 2)
+                             (if (= attribute identity-attribute) :value-lookup :index-lookup))
+                     clause])))))
 
 (defn- plans
   "Fused alternatives for patterns sharing an entity variable or constant,
@@ -183,7 +191,7 @@
   attribute is one column, so a row has one value per attribute and fusing is
   the join. A scan of every unit that partitions the patterns stays, so a
   schedule always exists."
-  [descriptor identity-attribute request]
+  [descriptor identity-attribute indexed? request]
   (let [patterns (filterv #(= :pattern (:kind %)) (:clauses request))
         fused (->> patterns
                    (remove #(= :ignore (ffirst (:terms %))))
@@ -197,7 +205,7 @@
         partition (concat fused (remove #(fused-ids (:id (first %))) single))
         maximum (get request :max-alternatives 32)
         _ (when (> (count partition) maximum) (fail! :query-source/limit :planning))
-        unit #(unit-plans descriptor identity-attribute request %)
+        unit #(unit-plans descriptor identity-attribute indexed? request %)
         required (into [] (comp (mapcat unit) (filter #(= :attribute-enumeration (:kind %)))) partition)
         required-ids (set (map :id required))]
     (into required (comp (mapcat unit) (remove #(required-ids (:id %))) (take (- maximum (count required))))
@@ -208,13 +216,17 @@
   {:binding-id binding-id :bindings bindings :entity (when (= :entity-lookup kind) supplied)})
 
 (defn- tasks
-  "The rows a cursor visits: every row for a scan, or the indexed rows of the
-  supplied keys, each with the bindings that may produce facts from it."
-  [{:keys [row-of-ref row-of-value]} {:keys [kind requires key-value bindings]} inputs]
-  (let [row-of (if (= :entity-lookup kind) row-of-ref row-of-value)
+  "The rows a cursor visits: nil for a scan of every row, or segments of
+  indexed rows, each with the bindings that may produce facts from them."
+  [{:keys [row-of-ref row-of-value]} {:keys [kind requires key-value bindings]} inputs rows-of]
+  (let [one (fn [row] (when row (doto (IntArrayList. 1) (.add (int row)))))
+        rows-of (case kind
+                  :index-lookup rows-of
+                  :entity-lookup #(one (row-of-ref %))
+                  #(one (row-of-value %)))
         task (fn [binding-id bindings supplied]
-               (when-let [row (row-of supplied)]
-                 [row [(candidate binding-id bindings kind supplied)]]))]
+               (when-let [rows (rows-of supplied)]
+                 [rows [(candidate binding-id bindings kind supplied)]]))]
     (cond
       (= :attribute-enumeration kind) nil
       (seq requires)
@@ -261,17 +273,21 @@
 (defn- next-entry! [{:keys [project tasks n state session-state metrics control]}]
   (let [project @project]
     (loop []
-      (let [{:keys [queue index]} @state
-            index (long index)]
+      (let [{:keys [queue index offset]} @state
+            index (long index)
+            offset (long (or offset 0))]
         (cond
           (seq queue) (peek queue)
           (= index n) nil
           :else
-          (let [_ (when (zero? (bit-and index 255)) (active! session-state control))
-                [row candidates] (if tasks (nth tasks index) [index nil])
+          (let [reads (long (:read-rows @metrics))
+                _ (when (zero? (bit-and reads 255)) (active! session-state control))
+                [^IntArrayList rows candidates] (when tasks (nth tasks index))
+                row (if rows (.get rows (int offset)) index)
+                last? (or (nil? rows) (= (inc offset) (.size rows)))
                 entries (project row candidates)]
-            (swap! metrics update :read-rows inc)
-            (swap! state assoc :index (inc index)
+            (swap! metrics assoc :read-rows (inc reads))
+            (swap! state assoc :index (if last? (inc index) index) :offset (if last? 0 (inc offset))
                    :queue (when (seq entries) (into clojure.lang.PersistentQueue/EMPTY entries)))
             (recur)))))))
 
@@ -375,10 +391,13 @@
                 (fail! :query-source/limit :open)))
           (ensure! (not (contains? open :bindings)) :open))
         (let [data @pinned
-              token (spi/reserve! control {:retained-bytes (+ 4096 (* 2 (:ref-bytes data))
+              index (when (= :index-lookup (:kind plan))
+                      ((:index! data) (:attribute (first (filter #(= (:anchor plan) (:id %)) (:clauses plan))))
+                       #(active! state control)))
+              token (spi/reserve! control {:retained-bytes (+ 4096 (* 2 (:ref-bytes data)) (:bytes index 0)
                                                              (* 3 (value/value-charge inputs)))})]
           (try
-            (let [tasks (tasks data plan inputs)
+            (let [tasks (tasks data plan inputs (:rows-of index))
                   cursor (->Cursor control (atom (row-projector data identity-attribute plan
                                                                 (throttled 4096 #(active! state control))))
                                    tasks (:columns plan) (if tasks (count tasks) (:rows data))
@@ -438,13 +457,14 @@
                     :prefilters (into #{} (map :id) predicates) :requires requires
                     :columns columns :scope-id (:scope-id request) :completion :all-bindings
                     :constraints constraints :estimate (estimate plan identity-attribute (:rows @(:pinned session)))
-                    :access {:kind kind :anchor-clause anchor}
+                    :access {:kind (if (= :index-lookup kind) :value-lookup kind) :anchor-clause anchor}
                     :properties {:replay :identical :ordering [] :blocking-state :none}
-                    :explain {:label (if (= :attribute-enumeration kind)
-                                       "tech.ml.dataset column scan"
+                    :explain {:label (case kind
+                                       :attribute-enumeration "tech.ml.dataset column scan"
+                                       :index-lookup "tech.ml.dataset value index lookup"
                                        "tech.ml.dataset key lookup")}}
                    (catch Throwable e (spi/release! reservation) (throw e)))))
-             (plans descriptor identity-attribute request))})))
+             (plans descriptor identity-attribute (:indexed? @(:pinned session)) request))})))
 
 (defn source
   "Create a reusable source for a caller-owned :dataset and validate its keys.

@@ -293,3 +293,57 @@
     (is (= :query/timeout
            (try (d/q query provider) nil
                 (catch clojure.lang.ExceptionInfo e (:error (ex-data e))))))))
+
+(deftest value-indexes-find-every-row-of-a-value
+  (let [n 3000
+        declaration (assoc definition :attributes {:person/team {:column :team :type :long}
+                                                    :person/tag {:column :tag :type :keyword}
+                                                    :person/city {:column :city :type :string}
+                                                    :person/score {:column :score :type :double}})
+        data {:id (long-array (range n))
+              :team (mapv #(when-not (zero? (mod % 11)) (mod % 30)) (range n))
+              :tag (mapv #(keyword (str "t" (mod % 7))) (range n))
+              :city (mapv #(nth ["Oslo" "oslo" "Øslo" nil] (mod % 4)) (range n))
+              :score (mapv #(double (mod % 5)) (range n))}
+        provider (source (ds/->dataset data) declaration)
+        ;; The ids of rows satisfying pred, computed from the source data.
+        expected (fn [pred] (set (for [i (range n) :when (pred i)] [i])))
+        explained (fn [q & args] (apply d/explain {:run? true} q provider args))
+        kinds (fn [e] (map #(get-in % [:access :kind]) (mapcat :steps (:regions e))))
+        read-rows (fn [e] (reduce + (map #(get-in % [:metrics :read-rows]) (:cursors e))))
+        team? #(and (not (zero? (mod % 11))) (= 7 (mod % 30)))]
+    (testing "a constant reads only its rows, and a missing cell is no fact"
+      (let [q '[:find ?id :in $s :where [$s ?e :person/team 7] [$s ?e :person/id ?id]]
+            e (explained q)]
+        (is (= (expected team?) (d/q q provider)))
+        (is (= [:value-lookup] (kinds e)))
+        (is (= (count (expected team?)) (read-rows e)))))
+    (testing "keyword and string values use query-key equality"
+      (is (= (expected #(= 3 (mod % 7)))
+             (d/q '[:find ?id :in $s :where [$s ?e :person/tag :t3] [$s ?e :person/id ?id]] provider)))
+      (is (= (expected #(= 1 (mod % 4)))
+             (d/q '[:find ?id :in $s :where [$s ?e :person/city "oslo"] [$s ?e :person/id ?id]] provider))))
+    (testing "a value of another type, and floating columns, keep the scan"
+      (is (empty? (d/q '[:find ?id :in $s :where [$s ?e :person/team "7"] [$s ?e :person/id ?id]] provider)))
+      (is (not-any? #{:value-lookup}
+                    (kinds (explained '[:find ?id :in $s :where [$s ?e :person/score 2.0] [$s ?e :person/id ?id]])))))
+    (testing "native keys drive dependent index lookups"
+      (let [conn (d/create-conn nil {:pick/team {:db/valueType :db.type/long}} {:kv-opts {:inmemory? true}})]
+        (try
+          (d/transact! conn [{:pick/team 7} {:pick/team 8} {:pick/team 99}])
+          (let [q '[:find ?id :in $ $s :where [?p :pick/team ?t] [$s ?e :person/team ?t] [$s ?e :person/id ?id]]
+                e (d/explain {:run? true} q @conn provider)
+                both #(and (not (zero? (mod % 11))) (#{7 8} (mod % 30)))]
+            (is (= (expected both) (d/q q @conn provider)))
+            (is (= (count (expected both)) (read-rows e))))
+          (finally (d/close conn)))))))
+
+(deftest cancelled-index-builds-are-not-kept
+  (let [n 400000
+        provider (source (ds/->dataset {:id (long-array (range n)) :team (long-array (map #(mod % 1000) (range n)))})
+                         (assoc definition :attributes {:person/team {:column :team :type :long}}))
+        q '{:find [?id] :in [$s] :where [[$s ?e :person/team 7] [$s ?e :person/id ?id]]}]
+    (is (= :query/timeout
+           (try (d/q (assoc q :timeout 1) provider) nil
+                (catch clojure.lang.ExceptionInfo e (:error (ex-data e))))))
+    (is (= 400 (count (d/q q provider))))))
