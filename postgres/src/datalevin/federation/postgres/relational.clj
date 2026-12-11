@@ -600,14 +600,17 @@
                       (when aggregate? " HAVING count(*) > 0"))
           size (str/join " + " (map #(str "COALESCE(octet_length(" % "::text)::bigint,0)") output-fields))
           too-large (str "oversized OR (" size ") > " (long max-row-bytes))
-          safe (str "NOT (" too-large ") AND NOT invalid")
+          ;; Size each row once. OFFSET 0 keeps PostgreSQL from inlining the
+          ;; flag into every column's CASE; the subquery still streams.
+          safe "NOT dtlv_too_large AND NOT invalid"
           window (when (:window request) (window-sql (:window request) outputs output-fields max-row-bytes))]
       (or (when (:datalevin.query.source/existence-key request)
             (keyed-existence request tables variables conditions invalid columns max-row-bytes))
           (cond-> {:sql (str "WITH " (when-let [cte (:cte bound)] (str cte ", ")) "matched AS (" matched "), result AS (" result ")"
                  (if window (:sql window)
-                   (str " SELECT " too-large ", invalid, "
-                        (str/join ", " (map #(str "CASE WHEN " safe " THEN " % " END") output-fields)) " FROM result")))
+                   (str " SELECT dtlv_too_large, invalid, "
+                        (str/join ", " (map #(str "CASE WHEN " safe " THEN " % " END") output-fields))
+                        " FROM (SELECT *, " too-large " AS dtlv_too_large FROM result OFFSET 0) AS checked")))
        :params (into (or (:params protection) params) (:params window)) :layout (mapv #(dissoc % :sql :modifier) outputs) :columns (:columns request)
        :physical-columns (count output-fields)
        :max-rows (when (and aggregate? (empty? grouping) (nil? window)) 1)}
@@ -667,21 +670,32 @@
 
 (defn row-reader
   "Prepare cursor-local decoders. Constructors are runtime state and never
-  enter the portable SQL plan or its captured metadata."
+  enter the portable SQL plan or its captured metadata. Each column's reader
+  resolves its types and result positions once, not per row."
   [query]
-  (let [layout (mapv (fn [column]
-                       (cond-> column (= :ref (:shape column))
-                         (assoc ::reference (ref/reference-constructor (:type column))))) (:layout query))]
-  (fn [^ResultSet rs]
-  (when (.getBoolean rs 1) (jdbc/fail! :query-source/limit :decode))
-  (when (.getBoolean rs 2) (jdbc/fail! :query-source/invalid :decode))
-  (first
-    (reduce (fn [[out index] {:keys [shape types count?] :as column}]
-              (let [values (mapv #(plan/decode-value %1 rs %2) types (range index (+ index (count types))))
-                    x (case shape :ref ((::reference column) values) :tuple values :scalar (first values))
-                    ;; clojure.core/count returns a boxed Integer for ordinary
-                    ;; collections. Preserve that representation in return maps.
-                    x (if (and count? (<= (long x) Integer/MAX_VALUE)) (int x) x)]
-                [(conj out x) (+ index (count types))])) [[] 3] layout)))))
+  (let [^objects readers
+        (loop [index 3 out [] layout (:layout query)]
+          (if-let [{:keys [shape types count?] :as column} (first layout)]
+            (let [fs (mapv plan/value-reader types (range index (+ index (count types))))
+                  values (fn [rs] (mapv #(% rs) fs))
+                  read (case shape
+                         :ref (let [c (ref/reference-constructor (:type column))] (fn [rs] (c (values rs))))
+                         :tuple values
+                         :scalar (first fs))
+                  ;; clojure.core/count returns a boxed Integer for ordinary
+                  ;; collections. Preserve that representation in return maps.
+                  read (if count?
+                         (fn [rs] (let [x (read rs)] (if (<= (long x) Integer/MAX_VALUE) (int x) x)))
+                         read)]
+              (recur (+ index (count types)) (conj out read) (next layout)))
+            (object-array out)))
+        n (alength readers)]
+    (fn [^ResultSet rs]
+      (when (.getBoolean rs 1) (jdbc/fail! :query-source/limit :decode))
+      (when (.getBoolean rs 2) (jdbc/fail! :query-source/invalid :decode))
+      (loop [i 0 out (transient [])]
+        (if (< i n)
+          (recur (inc i) (conj! out ((aget readers i) rs)))
+          (persistent! out))))))
 
 (defn read-row [query rs] ((row-reader query) rs))

@@ -188,6 +188,12 @@
   (doseq [mode [nil true :always "sql"]]
     (is (thrown? Exception (jdbc/profile! (assoc profile :whole-query-mode mode))))))
 
+(deftest fetch-size-admits-bulk-pages
+  (doseq [n [1 128 256 4096]]
+    (is (= n (:fetch-size (jdbc/profile! (assoc profile :fetch-size n))))))
+  (doseq [n [0 4097 1.5 nil]]
+    (is (thrown? clojure.lang.ExceptionInfo (jdbc/profile! (assoc profile :fetch-size n))))))
+
 (deftest bound-join-profile-modes
   (is (= :dependent (:bound-join-mode (jdbc/profile! profile))))
   (doseq [mode [:dependent :protected-prefix]]
@@ -210,8 +216,9 @@
         prefix (compile query :protected-prefix)
         dependent (compile query :dependent)]
     (is (:protected-prefix? prefix))
-    (is (= 1 (count (re-seq #" OFFSET 0" (:sql prefix)))))
-    (is (= 2 (count (re-seq #" OFFSET 0" (:sql dependent)))))
+    ;; Count plan fences, not the final row-size fence every statement has.
+    (is (= 1 (count (re-seq #" OFFSET 0(?!\) AS checked)" (:sql prefix)))))
+    (is (= 2 (count (re-seq #" OFFSET 0(?!\) AS checked)" (:sql dependent)))))
     (is (= [1.00M "item"] (:params prefix) (:params dependent)))
     (is (= (dissoc dependent :sql) (dissoc prefix :sql :protected-prefix?)))
     (let [ambiguous (assoc-in query [:clauses 1 :terms] '[[:var ?e] [:const :order/amount] [:var ?key]])]

@@ -519,6 +519,22 @@
                             (some-> x .toInstant)))]
     (when-not (.wasNull rs) x)))
 
+(defn value-reader
+  "decode-value for one column position, with its type resolved once. An
+  unknown type still fails only when a row is read."
+  [type i]
+  (let [i (int i)
+        f (case type
+            ("int2" "int4" "int8") (fn [^ResultSet rs] (.getLong rs i))
+            "bool" (fn [^ResultSet rs] (.getBoolean rs i))
+            ("text" "varchar" "enum") (fn [^ResultSet rs] (.getString rs i))
+            "numeric" (fn [^ResultSet rs] (.getBigDecimal rs i))
+            "float8" (fn [^ResultSet rs] (.getDouble rs i))
+            nil)]
+    (if f
+      (fn [^ResultSet rs] (let [x (f rs)] (when-not (.wasNull rs) x)))
+      (fn [rs] (decode-value type rs i)))))
+
 (defn decode [accepted column rs i]
   (let [physical (get-in accepted [:requirements :columns column])
         x (decode-value (pm/storage-type physical) rs i)]

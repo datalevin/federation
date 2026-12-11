@@ -45,7 +45,9 @@
 
 (defn- close-portal! [context state]
   (when-let [portal (:portal @state)]
-    (swap! state dissoc :portal)
+    (let [fetch (:fetch @state)]
+      (swap! state dissoc :portal :fetch)
+      (when fetch (try (.close ^java.sql.Statement fetch) (catch Exception _ nil))))
     ;; CLOSE and transaction rollback release backend resources even after the
     ;; read budget/deadline is exhausted. They do not retrieve provider data.
     (try
@@ -90,14 +92,18 @@
             (recur)))
         (and portal more?)
         (let [n (get-in context [:profile :fetch-size])
-              rows (jdbc/query! context :fetch (str "FETCH FORWARD " n " FROM " portal) []
+              ;; One prepared FETCH serves every page of the portal.
+              fetch (or (:fetch @state)
+                        (let [stmt (jdbc/statement context (str "FETCH FORWARD " n " FROM " portal) [])]
+                          (swap! state assoc :fetch stmt) stmt))
+              rows (jdbc/query-statement! context :fetch fetch
                                 (fn [^ResultSet rs]
                                   (if (:ordinal? candidate)
                                     (let [decoded (@decoder rs)]
                                       [(int (first decoded)) (vec (rest decoded))])
                                     [(if inputs (.getInt rs 1) 0)
                                      (if (:relational? candidate) (@decoder rs)
-                                         (plan/read-row accepted projection rs (if inputs 1 0)))])))]
+                                         (plan/read-row accepted projection rs (if inputs 1 0)))])) n)]
           (swap! metrics update :read-rows + (count rows))
           (swap! state assoc :remaining (seq rows) :more? (= n (count rows)))
           (recur))

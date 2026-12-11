@@ -1038,7 +1038,8 @@
                 (is (some? sql))
                 (when sql
                   (is (= (= :protected-prefix mode) (.contains ^String sql "dtlv_restricted AS MATERIALIZED")))
-                  (is (= (if (= :protected-prefix mode) 1 2) (count (re-seq #" OFFSET 0" sql))))))))
+                  ;; Count plan fences, not the final row-size fence.
+                  (is (= (if (= :protected-prefix mode) 1 2) (count (re-seq #" OFFSET 0(?!\) AS checked)" sql))))))))
           (finally (spi/-close-session! session) (control/close! ctl)))
         (is (released? ctl))))))
 
@@ -2483,6 +2484,66 @@
             (is (= cursors (count (:cursors explained))))
             (is (= expected (set (d/q query @conn p q))))))
         (is (zero? (:live-sessions (pg/statistics p))))))))
+
+(deftest many-fragment-keys-share-one-grouped-statement
+  ;; Keys beyond one keyed statement are not sent: one statement groups the
+  ;; partial aggregates by the join key, and the native side combines them.
+  ;; Seven names share 600 keys, so every name combines many partials.
+  (fragment-fixture! 600 1
+    (fn [conn _ items]
+      (sql! (str "UPDATE " (table "fragment_items") " SET price=order_id%5"))
+      (d/transact! conn (mapv (fn [[c id]] {:db/id c :customer/name (str "group-" (mod id 7))})
+                              (d/q '[:find ?c ?id :where [?c :customer/id ?id]] @conn)))
+      (let [base {:in '[$ $items] :where '[[?c :customer/id ?id] [?c :customer/name ?name]
+                                          [$items ?item :item/order ?id] [$items ?item :item/price ?price]]
+                  :query-source {:limits {:binding-rows 256}}}
+            provider (fn [enabled?] (pg/source items (assoc *profile* :relational? enabled?)))
+            ;; Without ?item, equal prices of different keys are one value,
+            ;; so partial sums cannot be added: those keys stay keyed.
+            cases [[(assoc base :find '[?name (count ?item)]) 1]
+                   [(assoc base :find '[?name (sum ?price)] :with '[?item]) 1]
+                   [(assoc base :find '[?name (min ?price) (max ?price) (count ?item)]) 1]
+                   [(assoc base :find '[?name (sum ?price)]) 3]]]
+        (doseq [[query cursors] cases]
+          (let [explained (d/explain {:run? true} query @conn (provider true))
+                expected (set (d/q query @conn (provider false)))]
+            (is (fragment-plan? explained))
+            (is (= cursors (count (:cursors explained))))
+            (is (= 7 (count expected)))
+            (is (= expected (set (d/q query @conn (provider true)))))))))))
+
+(deftest bulk-reductions-stream-delegated-rows
+  ;; A reduction receives delegated rows batch by batch, so neither the
+  ;; result quota nor retained memory grows with the result.
+  (sql! (str "CREATE TABLE " (table "bulk_rows") " (id bigint PRIMARY KEY, grp bigint, amount numeric(18,4))"))
+  (sql! (str "INSERT INTO " (table "bulk_rows") " SELECT i, i%10, 1.2500 FROM generate_series(1,20000) i"))
+  (let [rows (pg/source (pg/accept-mapping (pg/discover *profile* [*schema* "bulk_rows"])
+                          {:source-instance-id unit/source-id :identity-attribute :row/id
+                           :relation-id :test/bulk-rows :attributes {:bulk/group "grp" :bulk/amount "amount"}})
+                        ;; Pages beyond 2048 rows, admitted by a small row cap.
+                        (assoc *profile* :fetch-size 4096 :max-row-bytes 256))
+        small {:limits {:result-rows 1000}}
+        query {:find '[?id ?amount] :in '[$rows] :query-source small
+               :where '[[$rows ?r :row/id ?id] [$rows ?r :bulk/amount ?amount]]}
+        ids (assoc query :find '[[?id ...]])
+        grouped {:find '[?g (sum ?amount)] :with '[?r] :in '[$rows] :query-source small
+                 :where '[[$rows ?r :bulk/group ?g] [$rows ?r :bulk/amount ?amount]]}
+        ordered (assoc query :order-by '[[?id :desc]] :limit 3 :query-source {})
+        count+ (fn [n _] (inc n))]
+    (is (thrown? Exception (d/q query rows)))
+    (is (= 20000 (reduce count+ 0 (d/q-reducible query rows))))
+    (is (= 200010000 (reduce + 0 (d/q-reducible ids rows))))
+    (is (= 25000.0000M (reduce (fn [n [_ amount]] (+ n amount)) 0M (d/q-reducible query rows))))
+    (is (= (set (d/q grouped rows)) (reduce conj #{} (d/q-reducible grouped rows))))
+    ;; A reduced value stops fetching and closes the cursor.
+    (is (= :stop (reduce (fn [n _] (if (= 99 n) (reduced :stop) (inc n))) 0 (d/q-reducible query rows))))
+    ;; The reducing function's own error reaches the caller.
+    (is (= "rf failed" (try (reduce (fn [_ _] (throw (ex-info "rf failed" {}))) 0 (d/q-reducible query rows))
+                            (catch Exception e (ex-message e)))))
+    ;; Ordered windows and scalars reduce their ordinary result.
+    (is (= [[20000 1.2500M] [19999 1.2500M] [19998 1.2500M]] (reduce conj [] (d/q-reducible ordered rows))))
+    (is (= [20000] (reduce conj [] (d/q-reducible (assoc ids :find '[(count ?id) .] :query-source {}) rows))))
+    (is (zero? (:live-sessions (pg/statistics rows))))))
 
 (deftest mixed-fragment-aggregation-preserves-native-witnesses-and-find-with
   (fragment-fixture! 2 3

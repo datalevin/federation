@@ -387,7 +387,7 @@ Use the same context ID only for compatible database, role, and settings.
 | --- | --- | --- |
 | `:connect-timeout-ms` | `10000` | Maximum admission plus initial-checkout wait; also bounds each validation checkout |
 | `:statement-timeout-ms` | Remaining query time, or `10000` for calls without a deadline | Optional per-statement cap, in milliseconds, from 1 to 2,147,483,647 |
-| `:fetch-size` | `128` | Maximum rows per explicit server-cursor fetch; up to 256, reduced when needed to admit cursor workspace |
+| `:fetch-size` | `128` | Maximum rows per explicit server-cursor fetch; up to 4096, reduced when needed to admit cursor workspace. Each page reserves a worst case per row from `:max-row-bytes`, so large pages suit bulk reads with a raised `:retained-bytes` |
 | `:max-row-bytes` | `16384` | Maximum combined SQL text size of materialized values and keys per fact-access row, or the final returned row for delegated SQL |
 | `:fusion?` | `true` | Combine scalar attributes of one entity into one SQL access |
 | `:relational?` | `true` | Allow eligible SQL joins and aggregation |

@@ -81,6 +81,27 @@
                  (assoc ref/codec-limits :max-nodes 2)]]
     (is (thrown? clojure.lang.ExceptionInfo ((ref/reference-constructor (type-for [:long]) limits) [1])))))
 
+(deftest one-long-keys-match-the-generic-encoding
+  ;; Long keys take a direct encoding; boxed Integers and owned references go
+  ;; through the generic codec. Both must agree on wire, order and charges.
+  (let [type (type-for [:long]) make-reference (ref/reference-constructor type)]
+    (doseq [n [Long/MIN_VALUE -129 -1 0 1 255 256 Integer/MAX_VALUE Long/MAX_VALUE]
+            :let [fast (make-reference [n]) owned (ref/entity-ref type [n])]]
+      (is (= owned fast))
+      (is (= (hash owned) (hash fast)))
+      (is (zero? (compare owned fast)))
+      (is (Arrays/equals (ref/encode owned) (ref/encode fast)))
+      (is (= [n] (ref/key-tuple fast)))
+      (is (= [(.-nodes ^datalevin.federation.entity_ref.EntityRef owned) (.-depth ^datalevin.federation.entity_ref.EntityRef owned)]
+             [(.-nodes ^datalevin.federation.entity_ref.EntityRef fast) (.-depth ^datalevin.federation.entity_ref.EntityRef fast)]))
+      (when (<= Integer/MIN_VALUE n Integer/MAX_VALUE)
+        (let [generic (make-reference [(int n)])]
+          (is (= generic fast))
+          (is (= (value/-retained-bytes generic) (value/-retained-bytes fast))))))
+    (is (= (make-reference [5]) (make-reference (with-meta [5] {:note 1}))))
+    (doseq [key [[nil] ["5"] [5 6] [] '(5) [5.0]]]
+      (is (thrown? clojure.lang.ExceptionInfo (make-reference key))))))
+
 (deftest descriptor-equivalence-hash-and-order-laws
   (doseq [[a b] [[1 1N] [1M 1.00M] [(float 1.1) (double (float 1.1))]
                  [0.0 -0.0] [[1 2] '(1 2)]

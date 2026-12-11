@@ -64,7 +64,7 @@
     (when (contains? profile :statement-timeout-ms)
       (let [ms (:statement-timeout-ms profile)]
         (ensure! (and (integer? ms) (<= 1 ms Integer/MAX_VALUE)) :profile)))
-    (ensure! (and (integer? (:fetch-size profile)) (<= 1 (:fetch-size profile) 256)
+    (ensure! (and (integer? (:fetch-size profile)) (<= 1 (:fetch-size profile) 4096)
                   (boolean? (:fusion? profile)) (boolean? (:relational? profile))
                   (boolean? (:statistics? profile)) (boolean? (:filtered-statistics? profile))
                   (boolean? (:predicate-prefilters? profile))
@@ -235,6 +235,15 @@
   (request! context phase
     #(with-open [stmt (statement context sql params)] (.execute stmt))))
 
+(defn- read-rows [context phase ^PreparedStatement stmt read-row maximum]
+  (with-open [rs (.executeQuery stmt)]
+    (loop [out (transient [])]
+      (check! context)
+      (if (.next rs)
+        (do (when (>= (count out) maximum) (fail! :query-source/limit phase))
+            (recur (conj! out (read-row rs))))
+        (persistent! out)))))
+
 (defn query!
   ([context phase sql params read-row]
    (query! context phase sql params read-row 2048 nil))
@@ -242,13 +251,12 @@
   (request! context phase
     #(with-open [stmt (statement context sql params)]
        (when (some? fetch-size) (.setFetchSize stmt (int fetch-size)))
-       (with-open [rs (.executeQuery stmt)]
-       (loop [out []]
-         (check! context)
-         (if (.next rs)
-           (do (when (>= (count out) maximum) (fail! :query-source/limit phase))
-               (recur (conj out (read-row rs))))
-           out)))))))
+       (read-rows context phase stmt read-row maximum)))))
+
+(defn query-statement!
+  "Run a statement the caller prepared and owns, such as a repeated FETCH."
+  [context phase stmt read-row maximum]
+  (request! context phase #(read-rows context phase stmt read-row maximum)))
 
 (defn begin!
   "Establish one transaction-local authorization and decoding context."

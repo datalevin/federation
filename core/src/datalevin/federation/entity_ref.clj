@@ -389,30 +389,52 @@
           base (if shared?
                  64
                  (+' 256 (value/value-charge descriptor)
-                     (value/value-charge type-wire)))]
-      (fn [key]
-        (try
-          (preflight! key (budget limits) 0 true)
-          (ensure! (and (vector? key)
-                        (= (count types) (count key))
-                        (every? true? (map key-matches? types key))))
-          (let [decode? (volatile! false)
-                state (assoc (budget limits type-nodes type-depth)
-                             :decode-key? decode?)
-                key-bytes (encode-child (key-normalize key) state 1)
-                _ (ensure! (<= (alength key-bytes) key-byte-cap))
-                key-wire (immutable-bytes key-bytes)
-                ;; Decoding can expose duplicate collection members, validate
-                ;; number text, and count the contents of nested envelopes.
-                measured (if @decode?
-                           (let [state (budget limits type-nodes type-depth)]
-                             (decode-child key-bytes state 1)
-                             state)
-                           state)
-                retained (+' base (value/value-charge key-wire))]
-            (EntityRef. descriptor type-wire key-wire (long retained)
-                        (long @(:nodes measured)) (long @(:depth measured))))
-          (catch Exception _ (invalid!)))))
+                     (value/value-charge type-wire)))
+          generic
+          (fn [key]
+            (try
+              (preflight! key (budget limits) 0 true)
+              (ensure! (and (vector? key)
+                            (= (count types) (count key))
+                            (every? true? (map key-matches? types key))))
+              (let [decode? (volatile! false)
+                    state (assoc (budget limits type-nodes type-depth)
+                                 :decode-key? decode?)
+                    key-bytes (encode-child (key-normalize key) state 1)
+                    _ (ensure! (<= (alength key-bytes) key-byte-cap))
+                    key-wire (immutable-bytes key-bytes)
+                    ;; Decoding can expose duplicate collection members, validate
+                    ;; number text, and count the contents of nested envelopes.
+                    measured (if @decode?
+                               (let [state (budget limits type-nodes type-depth)]
+                                 (decode-child key-bytes state 1)
+                                 state)
+                               state)
+                    retained (+' base (value/value-charge key-wire))]
+                (EntityRef. descriptor type-wire key-wire (long retained)
+                            (long @(:nodes measured)) (long @(:depth measured))))
+              (catch Exception _ (invalid!))))
+          ;; Every Long of a one-long key encodes to the same 14-byte
+          ;; layout, with the same node and depth counts. Take those, and
+          ;; the admission checks, from one generic construction.
+          ^EntityRef sample
+          (when (= [:long] types)
+            (try (generic [0]) (catch Exception _ nil)))]
+      (if sample
+        (let [nodes (.-nodes sample) depth (.-depth sample)]
+          (fn [key]
+            (if (and (vector? key) (== 1 (count key))
+                     (instance? Long (nth key 0)) (nil? (meta key)))
+              (let [wire (immutable-bytes
+                           (.array (doto (ByteBuffer/allocate 14)
+                                     (.put (byte 15)) (.putInt 1)
+                                     (.put (byte 3))
+                                     (.putLong (long (nth key 0))))))]
+                (EntityRef. descriptor type-wire wire
+                            (long (+' base (value/value-charge wire)))
+                            nodes depth))
+              (generic key))))
+        generic))
     (catch Exception _ (invalid!))))
 
 (defn reference-constructor
