@@ -371,6 +371,25 @@
     (is (not (.contains (:sql minmax) "SELECT DISTINCT")))
     (is (.contains (:sql mixed) "SELECT DISTINCT"))))
 
+(deftest projected-table-keys-make-distinct-redundant
+  ;; The identity witness makes every matched row distinct already.
+  (let [compile (fn [with]
+                  (relational/compile-query
+                    {'$p accepted}
+                    (assoc (relational-request
+                             [{:kind :aggregate :operator :count
+                               :variable '?title}]
+                             [{:variable '?n :type :long :nullable? false}]
+                             [])
+                           :with with)
+                    4096))
+        keyed   (compile '[?e])
+        unkeyed (compile [])]
+    (is keyed)
+    (is unkeyed)
+    (is (not (.contains ^String (:sql keyed) "SELECT DISTINCT")))
+    (is (.contains ^String (:sql unkeyed) "SELECT DISTINCT"))))
+
 (deftest scalar-boolean-sql-is-exact-parameterized-and-bounded
   (let [a       {:kind :predicate
                  :operator :=

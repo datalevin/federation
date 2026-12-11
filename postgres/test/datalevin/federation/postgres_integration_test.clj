@@ -6111,3 +6111,56 @@
                                       {:relation-id (keyword "test" name)
                                        :identity-attribute :num/id})
                      *profile*))))))
+
+(deftest negated-source-facts-join-native-prefixes-as-column-absences
+  ;; A zip-less transaction matches only zip-less native spellings. Both
+  ;; negations stay in one fragment: the source's as a column absence, the
+  ;; native one in the native prefix.
+  (sql! (str "CREATE TABLE "
+             (table "txn")
+             " (id bigint PRIMARY KEY, city text, state text, zip text)"))
+  (sql! (str "INSERT INTO "
+             (table "txn")
+             " SELECT i, 'city' || (i % 20), 'S' || (i % 4),"
+             " CASE WHEN i % 5 = 0 THEN NULL ELSE lpad((i % 20)::text, 5, '0')"
+             " END FROM generate_series(1,400) i"))
+  (let [path     (u/tmp-dir (str "federation-postgres-zipless-" (random-uuid)))
+        conn     (d/get-conn path
+                             {:spelling/city {:db/valueType :db.type/string}
+                              :spelling/state {:db/valueType :db.type/string}
+                              :spelling/zip {:db/valueType :db.type/string}
+                              :spelling/place {:db/valueType :db.type/string}}
+                             {:background-sampling? false})
+        provider (pg/source (accept-relation "txn"
+                                             {:txn/city "city"
+                                              :txn/state "state"
+                                              :txn/zip "zip"})
+                            *profile*)
+        q        '[:find ?p (count ?t)
+                   :in $ $txn
+                   :where [$txn ?t :txn/city ?c] [$txn ?t :txn/state ?st]
+                   (not [$txn ?t :txn/zip _]) [?s :spelling/city ?c]
+                   [?s :spelling/state ?st] (not [?s :spelling/zip _])
+                   [?s :spelling/place ?p]]
+        ;; Spelling i covers city i and state i % 4; even ones carry a zip.
+        expected (frequencies
+                   (for [i     (range 1 401)
+                         :when (zero? (mod i 5))
+                         :let  [c (mod i 20)]
+                         :when (odd? c)]
+                     (str "place" (mod c 3))))]
+    (try
+      (d/transact! conn
+                   (vec (for [i (range 20)]
+                          (cond-> {:spelling/city (str "city" i)
+                                   :spelling/state (str "S" (mod i 4))
+                                   :spelling/place (str "place" (mod i 3))}
+                            (even? i) (assoc :spelling/zip
+                                             (format "%05d" i))))))
+      (is (seq expected))
+      (is (= expected (into {} (d/q q (d/db conn) provider))))
+      (let [explained (d/explain {:run? true} q (d/db conn) provider)]
+        (is (fragment-plan? explained))
+        (is (= 1 (count (:cursors explained)))))
+      (is (zero? (:live-sessions (pg/statistics provider))))
+      (finally (d/close conn) (u/delete-files path)))))

@@ -1150,8 +1150,25 @@
                                           (:type (variables variable))))
                                 (first (:sql (variables variable)))))
                             (:find request)))
+       ;; Delegated relations are tables with a validated primary key. When
+       ;; the projection carries every joined table's key columns, each
+       ;; matched row is already distinct, and DISTINCT would only hash or
+       ;; sort every row before grouping. Input rows, bound-join CTEs and
+       ;; protected rewrites can repeat a table row, so they keep it.
+       projected (into #{}
+                       (comp (remove native-expressions)
+                             (mapcat #(:raw-sql (variables %))))
+                       used)
+       keyed? (and (nil? input)
+                   (nil? bound)
+                   (not (:applied? protection))
+                   (every? (fn [{:keys [alias accepted]}]
+                             (every? #(projected
+                                        (str alias "." (jdbc/identifier %)))
+                                     (pm/key-columns accepted)))
+                           tables))
        matched (str "SELECT "
-                    (when-not extrema-only? "DISTINCT ")
+                    (when-not (or extrema-only? keyed?) "DISTINCT ")
                     (str/join ", " distinct-select)
                     " FROM " matched-from
                     " WHERE " (conjunction matched-conditions))
