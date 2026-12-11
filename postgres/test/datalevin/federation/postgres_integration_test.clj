@@ -9,6 +9,7 @@
    [datalevin.federation.postgres.jdbc :as jdbc]
    [datalevin.federation.postgres.statistics :as statistics]
    [datalevin.federation.postgres-test :as unit]
+   [datalevin.federation.numeric-aggregates :as numeric]
    [datalevin.query.source :as spi]
    [datalevin.query.source.batch :as batch]
    [datalevin.query.source.conformance :as conformance]
@@ -324,7 +325,7 @@
                                                         (* 16 1024 1024)}}}
                       failure  (error #(d/q q provider))]]
     (is (= (if (= '/ (first expression))
-             :query-source/provider
+             :query-source/arithmetic
              :query-source/limit)
            (:error failure)))
     (is (zero? (:live-sessions (pg/statistics provider))))))
@@ -434,7 +435,7 @@
                     :identity-attribute :row/id
                     :attributes {:row/group "g" :row/value "v"}})
         provider (pg/source accepted *profile*)]
-    (is (= :query-source/invalid
+    (is (= :query-source/arithmetic
            (category #(d/q {:find '[?g (sum ?v)]
                             :with '[?e]
                             :in '[$p]
@@ -6095,3 +6096,18 @@
                         hi))))
       (is (zero? (:live-sessions (pg/statistics provider))))
       (finally (d/close conn) (u/delete-files path)))))
+
+(deftest shared-numeric-aggregate-vectors
+  (let [n (atom 0)]
+    (numeric/check!
+      (fn [kind inputs]
+        (let [name (str "num_" (swap! n inc))]
+          (sql! (str "CREATE TABLE " (table name) " (id bigint PRIMARY KEY, x "
+                     ({:double "float8" :float "float4" :long "bigint"} kind)
+                     ")"))
+          (numeric/insert! *db* (table name) inputs)
+          (pg/source (accept-relation name
+                                      {:num/x "x"}
+                                      {:relation-id (keyword "test" name)
+                                       :identity-attribute :num/id})
+                     *profile*))))))

@@ -4,6 +4,7 @@
    [clojure.test :refer [deftest is testing use-fixtures]]
    [datalevin.core :as d]
    [datalevin.federation.entity-ref :as ref]
+   [datalevin.federation.numeric-aggregates :as numeric]
    [datalevin.federation.sql.jdbc :as jdbc]
    [datalevin.federation.sqlite :as sqlite]
    [datalevin.federation.sqlite.jdbc :as transport]
@@ -528,3 +529,24 @@
                             1))))
     (sql! "INSERT INTO orders (id, title) VALUES (4, 'Edsger'), (5, 'Barbara')")
     (is (= 5.0 (:rows (estimate scan))) "a changed file is counted again")))
+
+(deftest shared-numeric-aggregate-vectors
+  ;; SQLite stores NaN as NULL and -0.0 as 0, so those inputs cannot reach
+  ;; the reducer. The SQLite engine delegates no relational work.
+  (let [n (atom 0)]
+    (numeric/check!
+      (fn [kind inputs]
+        (let [table (str "num_" (swap! n inc))]
+          (sql! (str "CREATE TABLE " table " (id INTEGER PRIMARY KEY, x "
+                     (if (= :long kind) "INTEGER" "REAL")
+                     ")"))
+          (with-open [conn (DriverManager/getConnection
+                             (str "jdbc:sqlite:" (:path *profile*)))]
+            (numeric/insert! conn table inputs))
+          (sqlite/source (accept table (keyword "test" table) :num/id
+                                 {:num/x "x"})
+                         *profile*)))
+      :storable? #(not (or (Double/isNaN (double %))
+                           (= (Double/doubleToRawLongBits (double %))
+                              (Double/doubleToRawLongBits -0.0))))
+      :delegates? false)))

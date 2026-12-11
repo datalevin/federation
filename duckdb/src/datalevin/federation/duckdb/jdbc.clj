@@ -220,6 +220,15 @@
 (def ^:private relational
   {:text #(str % " COLLATE C") :bytes #(str "octet_length(encode(" % "))")})
 
+(defn- arithmetic-error?
+  "DuckDB sets no SQLSTATE. Its out-of-range errors and numeric casts that
+  overflow name the failure in the message."
+  [^java.sql.SQLException e]
+  (let [message (str (.getMessage e))]
+    (or (str/starts-with? message "Out of Range Error:")
+        (and (str/starts-with? message "Conversion Error:")
+             (str/includes? message "out of range")))))
+
 (def engine
   {:provider :duckdb
    :domain-tag :duckdb/table
@@ -239,4 +248,5 @@
    :binary-order binary-order
    :key-set-join? true
    :nan #(str "isnan(" % ")")
+   :arithmetic-error? arithmetic-error?
    :relational relational})

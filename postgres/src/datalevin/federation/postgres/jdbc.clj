@@ -284,7 +284,16 @@
                           (= "canceling statement due to statement timeout"
                              (.getMessage ^ServerErrorMessage server)))
                  {:limit :statement-timeout})))
-      (fail! (cond (or (= "42501" state)
+      (fail! (cond ;; numeric_value_out_of_range and division_by_zero from
+                   ;; the server are arithmetic errors, as in core. pgjdbc
+                   ;; raises 22003 itself for values it cannot decode, such
+                   ;; as a numeric NaN; those stay invalid.
+                   (and (#{"22003" "22012"} state)
+                        (instance? PSQLException error)
+                        (some? (.getServerErrorMessage
+                                 ^PSQLException error)))
+                   :query-source/arithmetic
+                   (or (= "42501" state)
                        (and state
                             (str/starts-with? state "28")))
                    :query-source/unauthorized

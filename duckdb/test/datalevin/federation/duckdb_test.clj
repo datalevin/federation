@@ -8,6 +8,7 @@
    [datalevin.federation.sql :as sql]
    [datalevin.federation.sql.jdbc :as jdbc]
    [datalevin.federation.entity-ref :as ref]
+   [datalevin.federation.numeric-aggregates :as numeric]
    [datalevin.util :as u])
   (:import
    [java.sql DriverManager SQLException]))
@@ -549,3 +550,20 @@
            (set (d/q wide source))))
     (is (delegated? narrow source))
     (is (= #{[1000000000000000000M]} (set (d/q narrow source))))))
+
+(deftest shared-numeric-aggregate-vectors
+  (let [n (atom 0)]
+    (numeric/check!
+      (fn [kind inputs]
+        (let [table (str "num_" (swap! n inc))]
+          (sql! (str "CREATE TABLE " table " (id BIGINT PRIMARY KEY, x "
+                     ({:double "DOUBLE" :float "FLOAT" :long "BIGINT"} kind)
+                     ")"))
+          (with-open [conn (DriverManager/getConnection
+                             (str "jdbc:duckdb:" (:path *profile*)))]
+            (numeric/insert! conn table inputs))
+          (duckdb/source (accept ["main" table]
+                                 (keyword "test" table)
+                                 :num/id
+                                 {:num/x "x"})
+                         *profile*))))))

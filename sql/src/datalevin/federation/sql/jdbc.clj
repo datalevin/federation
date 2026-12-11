@@ -61,12 +61,19 @@
 (defn check! [{:keys [control]}] (when control (spi/check-active! control)))
 
 (defn call!
+  "Run f, translating a driver failure. An engine's optional
+  :arithmetic-error? recognizes its arithmetic failures, such as an
+  aggregate overflow, which core reports the same way."
   [context phase f]
   (check! context)
   (try (f)
-       (catch SQLException _
+       (catch SQLException e
          (check! context)
-         (fail! :query-source/provider phase))))
+         (fail! (if (some-> (get-in context [:engine :arithmetic-error?])
+                            (apply [e]))
+                  :query-source/arithmetic
+                  :query-source/provider)
+                phase))))
 
 (defn close!
   [resource]
