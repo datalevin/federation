@@ -2468,15 +2468,16 @@
 (deftest fragment-key-batches-follow-the-declared-parameter-bound
   ;; Each key row adds parameters, so one statement can carry many more keys
   ;; than a lookup batch. The query's limits still bound every statement.
+  ;; The default limits admit all 600 keys at once.
   (fragment-fixture! 600 1
     (fn [conn orders items]
       (let [query {:find '[?name (sum ?price)] :with '[?item] :in '[$ $orders $items]
                    :where (vec (drop-while #(not= :where %) fragment-spending-query))}
             query (update query :where (comp vec rest))
-            wide (assoc query :query-source {:limits {:binding-rows 8192 :binding-bytes 16777216}})
+            narrow (assoc query :query-source {:limits {:binding-rows 256 :binding-bytes 2097152}})
             p (pg/source orders *profile*) q (pg/source items *profile*)
             expected (set (map #(vector (str "customer-" %) 1.2500M) (range 1 601)))]
-        (doseq [[query cursors] [[query 3] [wide 1]]]
+        (doseq [[query cursors] [[narrow 3] [query 1]]]
           (let [explained (d/explain {:run? true} query @conn p q)]
             (is (fragment-plan? explained))
             (is (= cursors (count (:cursors explained))))
@@ -2526,8 +2527,15 @@
         (is (fragment-plan? explained))
         (is (= 300 (:result-rows explained)))
         (is (= 300 (read-rows explained)))
-        (is (= 2 (count (:cursors explained))))
+        (is (= 1 (count (:cursors explained))))
         (is (< (reduce + (map #(get-in % [:metrics :external-requests]) (:cursors explained))) 16))
+        ;; Smaller binding limits split the groups across statements.
+        (let [query {:find '[?name (sum ?price)] :with '[?item] :in '[$ $orders $items]
+                     :where (vec (rest (drop-while #(not= :where %) fragment-spending-query)))
+                     :query-source {:limits {:binding-rows 256}}}
+              explained (d/explain {:run? true} query @conn orders items)]
+          (is (= 300 (:result-rows explained)))
+          (is (= 2 (count (:cursors explained)))))
         (is (zero? (:live-sessions (pg/statistics orders))))))))
 
 (deftest mixed-fragments-honor-native-filters-empty-prefixes-and-plan-only
