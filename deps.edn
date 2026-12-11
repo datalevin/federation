@@ -4,7 +4,13 @@
  :deps {org.clojure/clojure {:mvn/version "1.12.6"}
         org.postgresql/postgresql {:mvn/version "42.7.13"}
         datalevin/datalevin {:local/root "../datalevin"}}
- :aliases {:test {:extra-paths ["examples/src" "dev/src" "test" "core/test" "local/test" "file/test" "github/test" "postgres/test" "../datalevin/test-src"]
+ :aliases {:test {:extra-paths ["examples/src" "dev/src" "test" "core/test" "local/test" "file/test" "github/test" "postgres/test"
+                                "duckdb/src" "duckdb/test" "sqlite/src" "sqlite/test" "tmd/src" "tmd/test"
+                                "../datalevin/test-src"]
+                  ;; Keep these versions in step with the :duckdb, :sqlite and :tmd aliases.
+                  :extra-deps {org.duckdb/duckdb_jdbc {:mvn/version "2.0.1.0"}
+                               org.xerial/sqlite-jdbc {:mvn/version "3.54.1.0"}
+                               techascent/tech.ml.dataset {:mvn/version "8.027"}}
                   :jvm-opts ["--add-opens=java.base/java.lang=ALL-UNNAMED"
                              "--add-opens=java.base/java.nio=ALL-UNNAMED"
                              "--add-opens=java.base/java.util=ALL-UNNAMED"

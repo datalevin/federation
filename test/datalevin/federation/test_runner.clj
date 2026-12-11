@@ -26,7 +26,9 @@
             datalevin.federation.workflow-test datalevin.federation.local-test
             datalevin.federation.local-batch-test
             datalevin.federation.local-conformance-test
-            datalevin.federation.local-transport-test])
+            datalevin.federation.local-transport-test
+            datalevin.federation.duckdb-test datalevin.federation.sqlite-test
+            datalevin.federation.tmd-test])
 
         _ (run! require namespaces)
         {:keys [fail error]} (apply test/run-tests namespaces)]

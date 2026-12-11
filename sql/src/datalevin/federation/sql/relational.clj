@@ -46,6 +46,11 @@
   (when-let [[_ s] (re-matches #"DECIMAL\([0-9]+,\s*([0-9]+)\)" (str sql-type))]
     (Long/parseLong s)))
 
+(defn- precision
+  [sql-type]
+  (when-let [[_ p] (re-matches #"DECIMAL\(([0-9]+),\s*[0-9]+\)" (str sql-type))]
+    (Long/parseLong p)))
+
 ;; An expression is a variable's SQL: one field per key column for an entity
 ;; (:shape :ref), or one field for a scalar column (:shape :scalar).
 
@@ -79,6 +84,7 @@
              :types [type]
              :sql [(column-sql engine alias column type)]
              :scales [(scale (:sql-type (get columns column)))]
+             :precisions [(precision (:sql-type (get columns column)))]
              :columns []}))
       (let [body   (get-in accepted [:attributes attribute])
             column (get-in body [:extraction :expression 1])
@@ -91,6 +97,7 @@
          :types [type]
          :sql [(column-sql engine alias column type)]
          :scales [(scale (:sql-type (get columns column)))]
+         :precisions [(precision (:sql-type (get columns column)))]
          :columns [column]}))))
 
 (def ^:private equality-types #{:long :string :boolean :uuid :bigdec})
@@ -241,11 +248,15 @@
                            :type :long
                            :count? true})
       :sum (do (require! (and (= :scalar (:shape expr))
-                              (or (= :bigdec t)
+                              (or (and (= :bigdec t)
+                                       (some-> (first (:precisions expr))
+                                               (<= 18)))
                                   (and (= :long t)
                                        (contains? nonnegative variable)))))
                ;; Nonnegative partial sums cannot overflow before the total
-               ;; does.
+               ;; does. A decimal sum widens to 38 digits and raises an
+               ;; error past them, where the native sum is exact. Inputs of
+               ;; at most 18 digits need over 10^20 rows to reach that.
                {:sql (if (= :long t)
                        (str "CAST(sum(" (first field) ") AS BIGINT)")
                        (str "sum(" (first field) ")"))

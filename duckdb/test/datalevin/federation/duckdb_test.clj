@@ -477,9 +477,13 @@
 
 (deftest key-batches-return-each-row-once-per-exact-key
   ;; A NOCASE key matches 'ADA' to row 'ada' and a repeated key twice; the
-  ;; semi-join returns the row once and only exact keys receive it.
+  ;; semi-join returns the row once and only exact keys receive it. Filler
+  ;; rows keep the table larger than the native keys, so the planner sends
+  ;; key batches instead of scanning the table as a seed.
   (sql! "CREATE TABLE names (id VARCHAR COLLATE NOCASE PRIMARY KEY, v INTEGER)"
-        "INSERT INTO names VALUES ('ada', 1), ('bob', 2), ('cy', 3)")
+        "INSERT INTO names VALUES ('ada', 1), ('bob', 2), ('cy', 3)"
+        (str "INSERT INTO names SELECT 'filler' || i, 0 "
+             "FROM range(2000) AS generated(i)"))
   (let [source (duckdb/source
                  (accept ["main" "names"] :test/names :name/id {:name/v "v"})
                  *profile*)
@@ -522,3 +526,26 @@
         (is (= [10]
                (loop [out []]
                  (if (.next rs) (recur (conj out (.getInt rs 1))) out))))))))
+
+(deftest wide-decimal-sums-stay-native-where-duckdb-could-overflow
+  ;; DuckDB widens a decimal SUM to 38 digits and raises an error past them;
+  ;; the native sum is exact. Narrow inputs cannot reach that bound.
+  (sql! (str "CREATE TABLE ledger (id BIGINT PRIMARY KEY, wide DECIMAL(38,0), "
+             "narrow DECIMAL(18,0))")
+        (str "INSERT INTO ledger VALUES "
+             "(1, 99999999999999999999999999999999999999, 1), "
+             "(2, 1, 999999999999999999)"))
+  (let [source (duckdb/source (accept ["main" "ledger"]
+                                      :test/ledger
+                                      :entry/id
+                                      {:entry/wide "wide"
+                                       :entry/narrow "narrow"})
+                              *profile*)
+        wide   '[:find (sum ?x) :with ?e :in $p :where [$p ?e :entry/wide ?x]]
+        narrow '[:find (sum ?x) :with ?e :in $p :where
+                 [$p ?e :entry/narrow ?x]]]
+    (is (not (delegated? wide source)))
+    (is (= #{[100000000000000000000000000000000000000M]}
+           (set (d/q wide source))))
+    (is (delegated? narrow source))
+    (is (= #{[1000000000000000000M]} (set (d/q narrow source))))))
