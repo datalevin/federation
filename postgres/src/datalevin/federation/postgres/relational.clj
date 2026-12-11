@@ -215,6 +215,15 @@
               (:key-types expression)
               (if (= :ref (:shape expression)) (ref/key-tuple x) [x])))))
 
+(def max-input-bindings
+  "Key rows in one fragment statement; parameters bound it further."
+  8192)
+
+(def max-input-bytes
+  "Charged bytes of one fragment statement's key rows, enough for the most
+  rows of short keys."
+  16777216)
+
 (defn- input-relation [request]
   (when-let [columns (:inputs request)]
     (require! (and (= :relational (:mode request)) (vector? columns) (seq columns)
@@ -225,7 +234,7 @@
                          (mapv (fn [{:keys [type shape key-types]}]
                                  (if (= shape :ref) (ref/entity-ref type (mapv default-input key-types))
                                      (default-input type))) expressions)}])
-          _ (require! (<= 1 (count bindings) 256))
+          _ (require! (<= 1 (count bindings) max-input-bindings))
           params (atom [])
           names (mapcat #(cond-> (:input-names %) (:scale-name %) (conj (:scale-name %))) expressions)
           rows (mapv
@@ -643,6 +652,14 @@
 (defn compile-fragment [views request max-row-bytes]
   (when (= :relational-fragment (:mode request))
     (compile-query views (assoc request :mode :relational) max-row-bytes)))
+
+(defn fragment-binding-rows
+  "Key rows that fit one statement of a fragment compiled with one key row:
+  every row adds its own parameters within the protocol's 65535."
+  [compiled request]
+  (let [per-row (count (:params (input-relation (assoc request :mode :relational))))
+        fixed (- (count (:params compiled)) per-row)]
+    (max 1 (min max-input-bindings (quot (- 65535 fixed) (max 1 per-row))))))
 
 (defn compile-window [views request max-row-bytes]
   (when (and (= :relational-window (:mode request)) (:window request) (not (:inputs request)))

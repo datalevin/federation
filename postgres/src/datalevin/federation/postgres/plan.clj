@@ -155,8 +155,9 @@
 
 (defn independent-rows-upper-bound
   "Bound the independent EAV scan of one entity by its integral primary-key
-  interval. Ignore other filters since they can only reduce this bound."
-  [accepted clauses]
+  interval, from constant predicates and a bound key value. Ignore other
+  filters since they can only reduce this bound."
+  [accepted clauses bindings]
   (let [patterns (filterv #(= :pattern (:kind %)) clauses)
         [key-column :as key-columns] (pm/key-columns accepted)
         identity (get-in accepted [:identity :attribute])
@@ -179,7 +180,10 @@
                               :< [lo (min hi (dec' x))]
                               :<= [lo (min hi x)]
                               span)
-                            span))) [Long/MIN_VALUE Long/MAX_VALUE] clauses)
+                            span)))
+                      (let [x (get bindings (second key-term) ::unbound)]
+                        (if (int? x) [x x] [Long/MIN_VALUE Long/MAX_VALUE]))
+                      clauses)
               n (max 0 (inc' (-' hi lo)))]
           (when (<= n Long/MAX_VALUE) (long n)))))))
 

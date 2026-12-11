@@ -269,9 +269,9 @@
                       (= (:scope-id open) (get-in descriptor [:scope :id])) (= 0 (:region-id open))
                       (vector? inputs) (seq inputs) (vector? (:bindings open))
                       (<= 1 (count (:bindings open))
-                          (min (:max-binding-rows plan/constraints) (get-in request [:limits :binding-rows])))) :open)
+                          (min relational/max-input-bindings (get-in request [:limits :binding-rows])))) :open)
         (when (> (spi/binding-charge-bytes inputs (:bindings open))
-                 (min (:max-binding-bytes plan/constraints) (get-in request [:limits :binding-bytes])))
+                 (min relational/max-input-bytes (get-in request [:limits :binding-bytes])))
           (fail! :query-source/limit :open))
         (let [compiled (compile-relational! (:control request) accepted (assoc query :input-bindings (:bindings open))
                                            (get-in context [:profile :max-row-bytes]) false)]
@@ -767,13 +767,15 @@
     (when (and (:relational? profile) (= :relational-fragment (:mode request)) (seq (:inputs request)))
       (let [sources (:sources request)
             views (into {} (map (fn [{:keys [symbol descriptor]}] [symbol (::accepted descriptor)])) sources)]
-        (when (and (= descriptor (:descriptor (first sources))) (every? some? (vals views))
-                   (compile-relational! (:control request) views request (:max-row-bytes profile) true))
+        (when-let [compiled (and (= descriptor (:descriptor (first sources))) (every? some? (vals views))
+                                 (compile-relational! (:control request) views request (:max-row-bytes profile) true))]
           (let [independent-rows (when (and (:datalevin.query.source/independent-rows-upper-bound? request)
                                             (:fusion? profile) (= 1 (count sources)) (not (pm/spooled? accepted))
                                             (every? #(= :variable (:kind %)) (:find request)))
-                                   (plan/independent-rows-upper-bound accepted (:clauses request)))]
-            (cond-> {:columns (:columns request) :constraints (select-keys plan/constraints [:max-binding-rows :max-binding-bytes])
+                                   (plan/independent-rows-upper-bound accepted (:clauses request) (:bindings request)))]
+            (cond-> {:columns (:columns request)
+                     :constraints {:max-binding-rows (relational/fragment-binding-rows compiled request)
+                                   :max-binding-bytes relational/max-input-bytes}
                      :plan {:sources (mapv (fn [{:keys [symbol descriptor]}]
                                             {:symbol symbol :definition-fingerprint (:definition-fingerprint descriptor)}) sources)
                             :query (portable-query request [:mode :semantics-version :clauses :bindings :find :with :columns :inputs :datalevin.query.source/ignore-nil-extrema])}}

@@ -856,3 +856,19 @@
     (is (= [["(r.\"start_date\" < r.\"end_date\" OR NOT isfinite(r.\"start_date\") OR NOT isfinite(r.\"end_date\"))" []]]
            (filters facts)))
     (is (empty? (filters (take 1 facts))))))
+
+(deftest independent-row-bounds-count-a-bound-key-value
+  ;; A bound key value admits at most one row, as a constant predicate does,
+  ;; so an outer prefix need not enumerate native bindings to drive the read.
+  (let [pattern (fn [id attribute output]
+                  {:id id :kind :pattern :source-symbol '$p
+                   :terms [[:var '?e] [:const attribute] [:var output]]})
+        clauses [(pattern 0 :order/id '?id) (pattern 1 :order/title '?t)]
+        bound   #(plan/independent-rows-upper-bound accepted %1 %2)]
+    (is (= 1 (bound clauses '{?id 12345})))
+    (is (= 0 (bound (conj clauses {:id 2 :kind :predicate :operator :>
+                                   :args '[[:var ?id] [:const 20000]]})
+                    '{?id 12345})))
+    (is (nil? (bound clauses {})))
+    (is (nil? (bound clauses '{?id "12345"})))
+    (is (nil? (bound clauses '{?t 12345})))))

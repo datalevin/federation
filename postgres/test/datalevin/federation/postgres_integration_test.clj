@@ -2465,6 +2465,24 @@
         (is (= 2 (read-rows explained)))
         (is (= 1 (count (:cursors explained))))))))
 
+(deftest fragment-key-batches-follow-the-declared-parameter-bound
+  ;; Each key row adds parameters, so one statement can carry many more keys
+  ;; than a lookup batch. The query's limits still bound every statement.
+  (fragment-fixture! 600 1
+    (fn [conn orders items]
+      (let [query {:find '[?name (sum ?price)] :with '[?item] :in '[$ $orders $items]
+                   :where (vec (drop-while #(not= :where %) fragment-spending-query))}
+            query (update query :where (comp vec rest))
+            wide (assoc query :query-source {:limits {:binding-rows 8192 :binding-bytes 16777216}})
+            p (pg/source orders *profile*) q (pg/source items *profile*)
+            expected (set (map #(vector (str "customer-" %) 1.2500M) (range 1 601)))]
+        (doseq [[query cursors] [[query 3] [wide 1]]]
+          (let [explained (d/explain {:run? true} query @conn p q)]
+            (is (fragment-plan? explained))
+            (is (= cursors (count (:cursors explained))))
+            (is (= expected (set (d/q query @conn p q))))))
+        (is (zero? (:live-sessions (pg/statistics p))))))))
+
 (deftest mixed-fragment-aggregation-preserves-native-witnesses-and-find-with
   (fragment-fixture! 2 3
     (fn [conn orders items]
