@@ -2,18 +2,25 @@
   "Exact SQL delegation of flat joins and aggregates over the tables of one
   database file. Shapes whose Datalevin semantics are not established in SQL
   are declined, and core executes them as fact accesses."
-  (:require [clojure.string :as str]
-            [datalevin.federation.entity-ref :as ref]
-            [datalevin.federation.sql.jdbc :as jdbc]
-            [datalevin.query.source.value :as value])
-  (:import [java.math BigDecimal]
-           [java.sql ResultSet]))
+  (:require
+   [clojure.string :as str]
+   [datalevin.federation.entity-ref :as ref]
+   [datalevin.federation.sql.jdbc :as jdbc]
+   [datalevin.query.source.value :as value])
+  (:import
+   [java.math BigDecimal]
+   [java.sql ResultSet]))
 
 (set! *warn-on-reflection* true)
 
-(defn- unsupported! [] (throw (ex-info "Relational shape requires core execution" {::unsupported true})))
+(defn- unsupported!
+  []
+  (throw (ex-info "Relational shape requires core execution"
+                  {::unsupported true})))
 (defn- require! [ok] (when-not ok (unsupported!)))
-(defn- conjunction [xs] (if (seq xs) (str/join " AND " (map #(str "(" % ")") xs)) "TRUE"))
+(defn- conjunction
+  [xs]
+  (if (seq xs) (str/join " AND " (map #(str "(" % ")") xs)) "TRUE"))
 
 (defn like-pattern
   "A pattern for SQL LIKE ... ESCAPE '!' matching what the native matcher
@@ -21,56 +28,80 @@
   is dropped as the native matcher ignores it. Invalid escapes return nil."
   [pattern]
   (when (string? pattern)
-    (let [^String pattern pattern n (.length pattern)]
+    (let [^String pattern pattern
+          n (.length pattern)]
       (loop [i 0]
         (if (= i n)
           pattern
           (let [c (.charAt pattern i)]
-            (cond
-              (= c \u0000) nil
-              (= c \!) (if (= (inc i) n)
-                         (.substring pattern 0 i)
-                         (when (#{\! \% \_} (.charAt pattern (inc i))) (recur (+ i 2))))
-              :else (recur (inc i)))))))))
+            (cond (= c \u0000) nil
+                  (= c \!) (if (= (inc i) n)
+                             (.substring pattern 0 i)
+                             (when (#{\! \% \_} (.charAt pattern (inc i)))
+                               (recur (+ i 2))))
+                  :else (recur (inc i)))))))))
 
-(defn- scale [sql-type]
+(defn- scale
+  [sql-type]
   (when-let [[_ s] (re-matches #"DECIMAL\([0-9]+,\s*([0-9]+)\)" (str sql-type))]
     (Long/parseLong s)))
 
 ;; An expression is a variable's SQL: one field per key column for an entity
 ;; (:shape :ref), or one field for a scalar column (:shape :scalar).
 
-(defn- column-sql [{:keys [text]} alias column type]
+(defn- column-sql
+  [{:keys [text]} alias column type]
   (let [sql (str alias "." (jdbc/identifier column))]
     ;; Strings compare, group and match LIKE by binary code points.
     (if (= :string type) (text sql) sql)))
 
-(defn- key-expression [engine {:keys [accepted alias]}]
+(defn- key-expression
+  [engine {:keys [accepted alias]}]
   (let [{:keys [primary-key columns]} (:requirements accepted)
-        types (mapv #((:logical-type engine) (:sql-type (get columns %))) primary-key)]
-    {:shape :ref :type (get-in accepted [:identity :type]) :types types
+        types (mapv #((:logical-type engine) (:sql-type (get columns %)))
+                    primary-key)]
+    {:shape :ref
+     :type (get-in accepted [:identity :type])
+     :types types
      :sql (mapv #(column-sql engine alias %1 %2) primary-key types)
      :scales (mapv #(scale (:sql-type (get columns %))) primary-key)}))
 
-(defn- value-expression [engine {:keys [accepted alias]} attribute]
+(defn- value-expression
+  [engine {:keys [accepted alias]} attribute]
   (let [{:keys [primary-key columns]} (:requirements accepted)]
     (if (= attribute (get-in accepted [:identity :attribute]))
       (do (require! (= 1 (count primary-key)))
-          (let [column (first primary-key) type ((:logical-type engine) (:sql-type (get columns column)))]
-            {:shape :scalar :type type :types [type] :sql [(column-sql engine alias column type)]
-             :scales [(scale (:sql-type (get columns column)))] :columns []}))
-      (let [body (get-in accepted [:attributes attribute])
+          (let [column (first primary-key)
+                type   ((:logical-type engine)
+                         (:sql-type (get columns column)))]
+            {:shape :scalar
+             :type type
+             :types [type]
+             :sql [(column-sql engine alias column type)]
+             :scales [(scale (:sql-type (get columns column)))]
+             :columns []}))
+      (let [body   (get-in accepted [:attributes attribute])
             column (get-in body [:extraction :expression 1])
-            type (:type body)]
-        (require! (and body column type))
-        {:shape :scalar :type type :types [type] :sql [(column-sql engine alias column type)]
-         :scales [(scale (:sql-type (get columns column)))] :columns [column]}))))
+            type   (:type body)]
+        (require! (and body
+                       column
+                       type))
+        {:shape :scalar
+         :type type
+         :types [type]
+         :sql [(column-sql engine alias column type)]
+         :scales [(scale (:sql-type (get columns column)))]
+         :columns [column]}))))
 
 (def ^:private equality-types #{:long :string :boolean :uuid :bigdec})
 
-(defn- same-domain? [a b]
-  (and (= (:shape a) (:shape b)) (= (:type a) (:type b)) (= (:types a) (:types b))
-       (= (:scales a) (:scales b)) (every? equality-types (:types a))))
+(defn- same-domain?
+  [a b]
+  (and (= (:shape a) (:shape b))
+       (= (:type a) (:type b))
+       (= (:types a) (:types b))
+       (= (:scales a) (:scales b))
+       (every? equality-types (:types a))))
 
 (defn- equal-sql
   "Query-key equality of two expressions of one domain. Floating values are
@@ -84,16 +115,24 @@
   declined: Datalevin tells -0.0 from 0.0 where SQL equality does not."
   [{:keys [shape type types sql scales]} x]
   (let [xs (case shape
-             :ref (do (require! (and (ref/entity-ref? x) (value/matches-type? type x))) (ref/key-tuple x))
+             :ref (do (require! (and (ref/entity-ref? x)
+                                     (value/matches-type? type x)))
+                      (ref/key-tuple x))
              :scalar (do (require! (value/matches-type? type x)) [x]))]
     (require! (= (count xs) (count sql)))
     (let [parts (map (fn [field t s x]
                        (cond
                          ;; A column holds values of its own scale only.
-                         (= :bigdec t) (if (= s (.scale ^BigDecimal x)) [(str field " = ?") [x]] ["FALSE" []])
-                         (#{:long :string :boolean :uuid} t) [(str field " = ?") [x]]
+                         (= :bigdec t) (if (= s (.scale ^BigDecimal x))
+                                         [(str field " = ?") [x]]
+                                         ["FALSE" []])
+                         (#{:long :string :boolean :uuid} t) [(str field " = ?")
+                                                              [x]]
                          :else (unsupported!)))
-                     sql types scales xs)]
+                     sql
+                     types
+                     scales
+                     xs)]
       [(conjunction (map first parts)) (vec (mapcat second parts))])))
 
 (def ^:private comparisons {:< "<" :<= "<=" :> ">" :>= ">="})
@@ -103,90 +142,145 @@
   "`expr op x` as Datalevin's compare decides it. Clojure's compare treats
   NaN as equal to every number, so NaN satisfies <= and >= but not < or >."
   [{:keys [shape types sql]} op x {:keys [nan]}]
-  (require! (and (= :scalar shape) (comparisons op)))
-  (let [t (first types) field (first sql) cmp (str field " " (comparisons op) " ?")]
-    (cond
-      (and (= :long t) (int? x)) [cmp [(long x)]]
-      (and (= :bigdec t) (or (int? x) (decimal? x))) [cmp [(bigdec x)]]
-      (and (#{:double :float} t) (or (int? x) (and (double? x) (not (Double/isNaN x)))))
-      [(if (#{:<= :>=} op) (str cmp " OR " (nan field)) (str cmp " AND NOT " (nan field))) [(double x)]]
-      ;; With an ASCII bound, the first differing character orders UTF-16
-      ;; code units and UTF-8 bytes alike; non-ASCII sorts after ASCII in both.
-      (and (= :string t) (string? x) (every? #(< 0 (int %) 128) x)) [cmp [x]]
-      :else (unsupported!))))
+  (require! (and (= :scalar shape)
+                 (comparisons op)))
+  (let [t     (first types)
+        field (first sql)
+        cmp   (str field " " (comparisons op) " ?")]
+    (cond (and (= :long t)
+               (int? x))
+          [cmp [(long x)]]
+          (and (= :bigdec t)
+               (or (int? x) (decimal? x)))
+          [cmp [(bigdec x)]]
+          (and (#{:double :float} t)
+               (or (int? x)
+                   (and (double? x)
+                        (not (Double/isNaN x)))))
+          [(if (#{:<= :>=} op)
+             (str cmp " OR " (nan field))
+             (str cmp " AND NOT " (nan field))) [(double x)]]
+          ;; With an ASCII bound, the first differing character orders
+          ;; UTF-16 code units and UTF-8 bytes alike; non-ASCII sorts after
+          ;; ASCII in both.
+          (and (= :string t)
+               (string? x)
+               (every? #(< 0 (int %) 128) x))
+          [cmp [x]]
+          :else (unsupported!))))
 
-(defn- predicate-sql [variables nonnegative {:keys [kind operator args semantics-version]} engine]
-  (require! (and (= :predicate kind) (= 1 semantics-version) (= 2 (count args))))
-  (let [[a b] args
-        swap? (and (= :const (first a)) (= :var (first b)))
+(defn- predicate-sql
+  [variables nonnegative {:keys [kind operator args semantics-version]} engine]
+  (require! (and (= :predicate kind)
+                 (= 1 semantics-version)
+                 (= 2 (count args))))
+  (let [[a b]    args
+        swap?    (and (= :const (first a))
+                      (= :var (first b)))
         [a b op] (if swap? [b a (reversed operator)] [a b operator])
-        expr (when (= :var (first a)) (variables (second a)))]
-    (require! (and op expr))
+        expr     (when (= :var (first a)) (variables (second a)))]
+    (require! (and op
+                   expr))
     (if (= :var (first b))
       (let [other (variables (second b))]
         (require! other)
         (case op
           := [(equal-sql expr other) []]
           :not= [(str "NOT (" (equal-sql expr other) ")") []]
-          (do (require! (and (comparisons op) (= [:long] (:types expr)) (= [:long] (:types other))))
-              [(str (first (:sql expr)) " " (comparisons op) " " (first (:sql other))) []])))
+          (do (require! (and (comparisons op)
+                             (= [:long] (:types expr))
+                             (= [:long] (:types other))))
+              [(str (first (:sql expr))
+                    " " (comparisons op)
+                    " " (first (:sql other))) []])))
       (let [x (second b)]
         (require! (= :const (first b)))
         (case op
-          (:= :not=) (let [[sql params] (if (and (= :scalar (:shape expr)) (not (value/matches-type? (:type expr) x)))
-                                          ;; Equivalence across value types never holds.
-                                          (do (require! (not (ref/entity-ref? x))) ["FALSE" []])
-                                          (literal-sql expr x))]
+          (:= :not=) (let [[sql params]
+                           (if (and (= :scalar (:shape expr))
+                                    (not (value/matches-type? (:type expr) x)))
+                             ;; Equivalence across value types never holds.
+                             (do (require! (not (ref/entity-ref? x)))
+                                 ["FALSE" []])
+                             (literal-sql expr x))]
                        [(if (= op :not=) (str "NOT (" sql ")") sql) params])
-          (:< :<= :> :>=) (do (when (and (#{:> :>=} op) (int? x) (not (neg? (long x))))
+          (:< :<= :> :>=) (do (when (and (#{:> :>=} op)
+                                         (int? x)
+                                         (not (neg? (long x))))
                                 (vswap! nonnegative conj (second a)))
                               (ordered-sql expr op x engine))
           (:in :not-in)
           (let [t (first (:types expr))]
-            (require! (and (= :scalar (:shape expr)) (#{:long :string} t)
-                           (or (sequential? x) (set? x)) (<= (count x) 1024)))
+            (require! (and (= :scalar (:shape expr))
+                           (#{:long :string} t)
+                           (or (sequential? x) (set? x))
+                           (<= (count x) 1024)))
             (let [xs (vec (distinct (filter #(value/matches-type? t %) x)))]
               [(if (empty? xs)
                  (if (= op :in) "FALSE" "TRUE")
-                 (str (first (:sql expr)) (if (= op :in) " IN (" " NOT IN (")
-                      (str/join ", " (repeat (count xs) "?")) ")"))
-               xs]))
-          (:like :not-like)
-          (let [p (like-pattern x)]
-            (require! (and (= [:string] (:types expr)) p))
-            [(str (when (= op :not-like) "NOT ") (first (:sql expr)) " LIKE ? ESCAPE '!'") [p]])
+                 (str (first (:sql expr))
+                      (if (= op :in) " IN (" " NOT IN (")
+                      (str/join ", " (repeat (count xs) "?"))
+                      ")")) xs]))
+          (:like :not-like) (let [p (like-pattern x)]
+                              (require! (and (= [:string] (:types expr))
+                                             p))
+                              [(str (when (= op :not-like) "NOT ")
+                                    (first (:sql expr))
+                                    " LIKE ? ESCAPE '!'") [p]])
           (unsupported!))))))
 
-(defn- aggregate-sql [{:keys [operator variable]} expr field nonnegative]
+(defn- aggregate-sql
+  [{:keys [operator variable]} expr field nonnegative]
   (let [t (first (:types expr))]
     (case operator
       :count {:sql "count(*)" :type :long :count? true}
-      :count-distinct (do (require! (and (= 1 (count field)) (every? equality-types (:types expr))))
-                          {:sql (str "count(DISTINCT " (first field) ")") :type :long :count? true})
+      :count-distinct (do (require! (and (= 1 (count field))
+                                         (every? equality-types (:types expr))))
+                          {:sql (str "count(DISTINCT " (first field) ")")
+                           :type :long
+                           :count? true})
       :sum (do (require! (and (= :scalar (:shape expr))
-                              (or (= :bigdec t) (and (= :long t) (contains? nonnegative variable)))))
-               ;; Nonnegative partial sums cannot overflow before the total does.
-               {:sql (if (= :long t) (str "CAST(sum(" (first field) ") AS BIGINT)") (str "sum(" (first field) ")"))
+                              (or (= :bigdec t)
+                                  (and (= :long t)
+                                       (contains? nonnegative variable)))))
+               ;; Nonnegative partial sums cannot overflow before the total
+               ;; does.
+               {:sql (if (= :long t)
+                       (str "CAST(sum(" (first field) ") AS BIGINT)")
+                       (str "sum(" (first field) ")"))
                 :type t})
-      (:min :max) (do (require! (and (= :scalar (:shape expr)) (#{:long :bigdec} t)))
-                      {:sql (str (name operator) "(" (first field) ")") :type t})
+      (:min :max) (do (require! (and (= :scalar (:shape expr))
+                                     (#{:long :bigdec} t)))
+                      {:sql (str (name operator) "(" (first field) ")")
+                       :type t})
       (unsupported!))))
 
-(defn- sources! [engine descriptor request]
+(defn- sources!
+  [engine descriptor request]
   (let [sources (:sources request)]
-    (require! (and (vector? sources) (seq sources)))
-    (into {}
-          (map (fn [{:keys [symbol] d :descriptor}]
-                 (require! (and (= (:provider engine) (get-in d [:datalevin.federation.sql/accepted :dependencies :provider :name]))
-                                (= (:source-instance-id d) (:source-instance-id descriptor))
-                                (= (:compute-context-id d) (:compute-context-id descriptor))
-                                (= (:datalevin.federation.sql/profile d) (:datalevin.federation.sql/profile descriptor))))
-                 [symbol d]))
-          sources)))
+    (require! (and (vector? sources)
+                   (seq sources)))
+    (into
+      {}
+      (map (fn [{:keys [symbol] d :descriptor}]
+             (require!
+               (and (= (:provider engine)
+                       (get-in d
+                               [:datalevin.federation.sql/accepted :dependencies
+                                :provider :name]))
+                    (= (:source-instance-id d) (:source-instance-id descriptor))
+                    (= (:compute-context-id d) (:compute-context-id descriptor))
+                    (= (:datalevin.federation.sql/profile d)
+                       (:datalevin.federation.sql/profile descriptor))))
+             [symbol d]))
+      sources)))
 
 (def ^:private declined-keys
-  [:inputs :datalevin.query.source/decimal-expressions :datalevin.query.source/native-extrema
-   :datalevin.query.source/existence-key :datalevin.query.source/integer-reference-key
+  [:inputs :datalevin.query.source/decimal-expressions
+   :datalevin.query.source/native-extrema
+   :datalevin.query.source/existence-key
+   :datalevin.query.source/integer-reference-key
    :datalevin.query.source/fanout-key])
 
 (defn compile-query
@@ -194,127 +288,227 @@
   or nil. The plan names each table by its definition fingerprint."
   [engine descriptor request max-row-bytes]
   (try
-    (require! (and (:relational engine) (= :relational (:mode request)) (= 1 (:semantics-version request))
-                   (seq (:find request)) (not-any? #(seq (get request %)) declined-keys)))
+    (require! (and (:relational engine)
+                   (= :relational (:mode request))
+                   (= 1 (:semantics-version request))
+                   (seq (:find request))
+                   (not-any? #(seq (get request %)) declined-keys)))
     (let [hooks (merge engine (:relational engine))
           descriptors (sources! engine descriptor request)
           clauses (:clauses request)
           patterns (filterv #(= :pattern (:kind %)) clauses)
           predicates (filterv #(= :predicate (:kind %)) clauses)
-          _ (require! (and (= (count clauses) (+ (count patterns) (count predicates)))
+          _ (require! (and (= (count clauses)
+                              (+ (count patterns) (count predicates)))
                            (<= 1 (count patterns) 32)))
-          ;; One table instance per source and entity: a key selects one row.
+          ;; One table instance per source and entity: a key selects one
+          ;; row.
           state
           (reduce
             (fn [{:keys [tables] :as state} {:keys [id source-symbol terms]}]
               (require! (= 3 (count terms)))
               (let [[entity [atag attribute] val] terms
-                    d (descriptors source-symbol)
-                    _ (require! (and d (= :const atag)))
+                    d        (descriptors source-symbol)
+                    _        (require! (and d
+                                            (= :const atag)))
                     accepted (:datalevin.federation.sql/accepted d)
-                    k [source-symbol (if (= :ignore (first entity)) [:occurrence id] entity)]
-                    table (or (tables k)
-                              {:alias (str "r" (count tables)) :accepted accepted
-                               :fingerprint (:definition-fingerprint d)})
-                    vexpr (value-expression hooks table attribute)
-                    state (-> state
-                              (assoc-in [:tables k] table)
-                              (update :conditions into (map #(str (:alias table) "." (jdbc/identifier %) " IS NOT NULL")
-                                                            (:columns vexpr))))]
-                (reduce (fn [state [term expr]]
-                          (case (first term)
-                            :ignore state
-                            :const (let [[sql params] (literal-sql expr (second term))]
-                                     (-> state (update :conditions conj sql) (update :params into params)))
-                            :var (let [v (second term)
-                                       before (get-in state [:variables v])
-                                       state (if before
-                                               (update state :conditions conj (equal-sql before expr))
-                                               (assoc-in state [:variables v] expr))]
-                                   (if (contains? (:bindings request) v)
-                                     (let [[sql params] (literal-sql expr (get-in request [:bindings v]))]
-                                       (-> state (update :conditions conj sql) (update :params into params)))
-                                     state))
-                            (unsupported!)))
-                        state
-                        [[entity (key-expression hooks table)] [val (dissoc vexpr :columns)]])))
+                    k        [source-symbol
+                              (if (= :ignore (first entity))
+                                [:occurrence id]
+                                entity)]
+                    table    (or (tables k)
+                                 {:alias (str "r" (count tables))
+                                  :accepted accepted
+                                  :fingerprint (:definition-fingerprint d)})
+                    vexpr    (value-expression hooks table attribute)
+                    state    (-> state
+                                 (assoc-in [:tables k] table)
+                                 (update :conditions
+                                         into
+                                         (map #(str (:alias table)
+                                                    "."
+                                                    (jdbc/identifier %)
+                                                    " IS NOT NULL")
+                                              (:columns vexpr))))]
+                (reduce
+                  (fn [state [term expr]]
+                    (case (first term)
+                      :ignore state
+                      :const (let [[sql params] (literal-sql expr
+                                                             (second term))]
+                               (-> state
+                                   (update :conditions conj sql)
+                                   (update :params into params)))
+                      :var (let [v      (second term)
+                                 before (get-in state [:variables v])
+                                 state  (if before
+                                          (update state
+                                                  :conditions
+                                                  conj
+                                                  (equal-sql before expr))
+                                          (assoc-in state [:variables v] expr))]
+                             (if (contains? (:bindings request) v)
+                               (let [[sql params] (literal-sql
+                                                    expr
+                                                    (get-in request
+                                                            [:bindings v]))]
+                                 (-> state
+                                     (update :conditions conj sql)
+                                     (update :params into params)))
+                               state))
+                      (unsupported!)))
+                  state
+                  [[entity (key-expression hooks table)]
+                   [val (dissoc vexpr :columns)]])))
             {:tables (array-map) :variables {} :conditions [] :params []}
             patterns)
+
           variables (:variables state)
           nonnegative (volatile! #{})
-          filters (mapv #(predicate-sql variables nonnegative % hooks) predicates)
-          used (vec (distinct (concat (map :variable (:find request)) (:with request))))
+          filters (mapv #(predicate-sql variables nonnegative % hooks)
+                        predicates)
+          used (vec (distinct (concat (map :variable (:find request))
+                                      (:with request))))
           ;; SQL DISTINCT merges NaNs and signed zeros, which query keys
-          ;; keep apart, so returned and grouped values must not be floating.
-          _ (require! (every? #(some->> (variables %) :types (every? equality-types)) used))
-          fields (into {} (map-indexed (fn [i v]
-                                         [v (mapv #(str "v" i "_" %)
-                                                  (range (count (:sql (variables v)))))]))
+          ;; keep apart, so returned and grouped values must not be
+          ;; floating.
+          _ (require! (every? #(some->> (variables %)
+                                        :types
+                                        (every? equality-types))
+                              used))
+          fields (into {}
+                       (map-indexed (fn [i v] [v
+                                               (mapv #(str "v" i "_" %)
+                                                     (range (count (:sql
+                                                                     (variables
+                                                                       v)))))]))
                        used)
           aggregate? (some #(= :aggregate (:kind %)) (:find request))
           outputs (mapv (fn [{:keys [kind variable] :as find}]
                           (let [expr (variables variable)
-                                n (count (:sql expr))]
+                                n    (count (:sql expr))]
                             (if (= :variable kind)
-                              {:layout {:shape (:shape expr) :type (:type expr) :types (:types expr)}
+                              {:layout {:shape (:shape expr)
+                                        :type (:type expr)
+                                        :types (:types expr)}
                                :sql (subvec (fields variable) 0 n)}
-                              (let [{:keys [sql type count?]} (aggregate-sql find expr (fields variable) @nonnegative)]
-                                {:layout {:shape :scalar :type (if count? :long :data) :types [type] :count? count?}
+                              (let [{:keys [sql type count?]}
+                                    (aggregate-sql find
+                                                   expr
+                                                   (fields variable)
+                                                   @nonnegative)]
+                                {:layout {:shape :scalar
+                                          :type (if count? :long :data)
+                                          :types [type]
+                                          :count? count?}
                                  :sql [sql]}))))
                         (:find request))
           columns (:columns request)
-          _ (require! (and (vector? columns) (= (count outputs) (count columns))
+          _ (require! (and (vector? columns)
+                           (= (count outputs) (count columns))
                            (every? true?
-                                   (map (fn [find output column]
-                                          (and (= (:type column) (get-in output [:layout :type]))
-                                               (= (:nullable? column) (boolean (#{:min :max} (:operator find))))))
-                                        (:find request) outputs columns))))
-          output-fields (mapv #(str "o" %) (range (reduce + (map #(count (:sql %)) outputs))))
-          grouping (vec (mapcat (fn [{:keys [kind variable]}] (when (= :variable kind) (fields variable)))
-                                (:find request)))
+                                   (map
+                                     (fn [find output column]
+                                       (and (= (:type column)
+                                               (get-in output [:layout :type]))
+                                            (= (:nullable? column)
+                                               (boolean (#{:min :max}
+                                                         (:operator find))))))
+                                     (:find request)
+                                     outputs
+                                     columns))))
+          output-fields
+          (mapv #(str "o" %) (range (reduce + (map #(count (:sql %)) outputs))))
+
+          grouping (vec (mapcat (fn [{:keys [kind variable]}]
+                                  (when (= :variable kind) (fields variable)))
+                          (:find request)))
           tables (vals (:tables state))
-          matched (str "SELECT DISTINCT "
-                       (str/join ", " (mapcat (fn [v] (map #(str %1 " AS " %2) (:sql (variables v)) (fields v)))
+          matched
+          (str "SELECT DISTINCT " (str/join ", "
+                                            (mapcat (fn [v]
+                                                      (map #(str %1 " AS " %2)
+                                                           (:sql (variables v))
+                                                           (fields v)))
                                               used))
-                       " FROM " (str/join ", " (map #(str (jdbc/relation (get-in % [:accepted :requirements :table]))
-                                                          " AS " (:alias %)) tables))
-                       " WHERE " (conjunction (into (:conditions state) (map first filters))))
-          result (str "SELECT " (str/join ", " (map #(str %1 " AS " %2) (mapcat :sql outputs) output-fields))
+               " FROM " (str/join ", "
+                                  (map #(str (jdbc/relation
+                                               (get-in %
+                                                       [:accepted :requirements
+                                                        :table]))
+                                             " AS "
+                                             (:alias %))
+                                       tables))
+               " WHERE " (conjunction (into (:conditions state)
+                                            (map first filters))))
+
+          result (str "SELECT "
+                      (str/join ", "
+                                (map #(str %1 " AS " %2)
+                                     (mapcat :sql outputs)
+                                     output-fields))
                       " FROM matched"
-                      (when (and aggregate? (seq grouping)) (str " GROUP BY " (str/join ", " grouping)))
+                      (when (and aggregate?
+                                 (seq grouping))
+                        (str " GROUP BY " (str/join ", " grouping)))
                       (when aggregate? " HAVING count(*) > 0"))
           ;; Only returned strings cross the wire; their size is bounded.
           strings (keep (fn [[field t]] (when (= :string t) field))
-                        (map vector output-fields (mapcat #(get-in % [:layout :types]) outputs)))
+                        (map vector
+                             output-fields
+                             (mapcat #(get-in % [:layout :types]) outputs)))
           oversized (if (seq strings)
-                      (str/join " OR " (map #(str "COALESCE(" ((:bytes hooks) %) " > " (long max-row-bytes) ", FALSE)") strings))
+                      (str/join " OR "
+                                (map #(str "COALESCE("
+                                           ((:bytes hooks) %)
+                                           " > "
+                                           (long max-row-bytes)
+                                           ", FALSE)")
+                                     strings))
                       "FALSE")
           params (into (:params state) (mapcat second) filters)]
       (require! (<= (count params) 32767))
-      {:sql (str "WITH matched AS (" matched "), result AS (" result ") SELECT " oversized ", "
-                 (str/join ", " output-fields) " FROM result")
+      {:sql (str "WITH matched AS ("
+                 matched
+                 "), result AS ("
+                 result
+                 ") SELECT "
+                 oversized
+                 ", "
+                 (str/join ", " output-fields)
+                 " FROM result")
        :params params
        :fingerprints (into (sorted-set) (map :fingerprint) tables)
        :layout (mapv :layout outputs)})
-    (catch clojure.lang.ExceptionInfo e (if (::unsupported (ex-data e)) nil (throw e)))))
+    (catch clojure.lang.ExceptionInfo e
+      (if (::unsupported (ex-data e)) nil (throw e)))))
 
 (defn row-reader
   "Cursor-local decoding of a plan's rows. Reference constructors are
   runtime state and never enter the plan."
   [engine plan]
   (let [scalar (:scalar engine)
-        layout (mapv #(cond-> % (= :ref (:shape %)) (assoc ::make-ref (ref/reference-constructor (:type %) ref/codec-limits)))
+        layout (mapv #(cond-> %
+                        (= :ref (:shape %)) (assoc ::make-ref
+                                                   (ref/reference-constructor
+                                                     (:type %)
+                                                     ref/codec-limits)))
                      (:layout plan))]
     (fn [^ResultSet rs]
       (when (.getBoolean rs 1) (jdbc/fail! :query-source/limit :fetch))
-      (loop [i 2 out (transient []) [{:keys [shape types count?] :as column} & more] layout]
+      (loop [i   2
+             out (transient [])
+             [{:keys [shape types count?] :as column} & more] layout]
         (if-not column
           (persistent! out)
-          (let [n (count types)
+          (let [n      (count types)
                 values (mapv #(scalar rs (+ i %1) %2 nil) (range n) types)
-                x (case shape
-                    :ref ((::make-ref column) values)
-                    :scalar (first values))
+                x      (case shape
+                         :ref ((::make-ref column) values)
+                         :scalar (first values))
                 ;; clojure.core/count returns an Integer when it fits.
-                x (if (and count? (<= (long x) Integer/MAX_VALUE)) (int x) x)]
+                x      (if (and count?
+                                (<= (long x) Integer/MAX_VALUE))
+                         (int x)
+                         x)]
             (recur (+ i n) (conj! out x) more)))))))

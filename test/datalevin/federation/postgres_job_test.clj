@@ -1,9 +1,13 @@
 (ns datalevin.federation.postgres-job-test
-  (:require [clojure.test :refer [deftest is testing]]
-            [datalevin.federation.postgres-job :as job]))
+  (:require
+   [clojure.test :refer [deftest is testing]]
+   [datalevin.federation.postgres-job :as job]))
 
-(defn pairs [native adapter]
-  (mapv (fn [n a] {:native {:elapsed-ns n} :adapter {:elapsed-ns a}}) native adapter))
+(defn pairs
+  [native adapter]
+  (mapv (fn [n a] {:native {:elapsed-ns n} :adapter {:elapsed-ns a}})
+        native
+        adapter))
 
 (deftest a-win-requires-repeated-measurements-and-a-margin
   (let [fast (pairs (repeat 7 200) (repeat 7 100))]
@@ -12,8 +16,11 @@
     (is (false? (:win? (job/comparison fast false))))
     (is (false? (:win? (job/comparison (take 4 fast) true)))))
   (testing "a faster median alone does not establish a repeatable win"
-    (is (false? (:win? (job/comparison (pairs (repeat 7 200) [100 100 100 100 300 300 300]) true)))))
-  (is (false? (:win? (job/comparison (pairs (repeat 7 105) (repeat 7 100)) true)))))
+    (is (false? (:win? (job/comparison (pairs (repeat 7 200)
+                                              [100 100 100 100 300 300 300])
+                                       true)))))
+  (is (false? (:win? (job/comparison (pairs (repeat 7 105) (repeat 7 100))
+                                     true)))))
 
 (deftest summary-retains-the-observed-tail
   (is (= {:samples 5 :min-ns 1 :median-ns 3 :p95-ns 100 :max-ns 100}
@@ -24,18 +31,27 @@
 (deftest benchmark-configuration-stays-explicit
   (is (= :6a (:query (job/options! {}))))
   (doseq [options [{:query :unknown} {:samples 0} {:timeout-ms -1}
-                   {:jdbc-url "secret"} {:limits {:made-up 1}} {:limits {:external-requests 0}} {:limits nil}
+                   {:jdbc-url "secret"} {:limits {:made-up 1}}
+                   {:limits {:external-requests 0}} {:limits nil}
                    {:max-row-bytes 0} {:max-row-bytes 1048577}]]
     (is (thrown? clojure.lang.ExceptionInfo (job/options! options))))
-  (is (= 8192 (get-in (job/options! {:limits {:external-requests 8192}}) [:limits :external-requests]))))
+  (is (= 8192
+         (get-in (job/options! {:limits {:external-requests 8192}})
+                 [:limits :external-requests]))))
 
 (deftest job-6d-retains-its-keyword-set-and-year-bound
   (is (= :6d (:query (job/options! {:query :6d}))))
   (is (= true (:filtered-statistics? (job/options! {}))))
   (is (= '[(> ?year 2000)] (get-in job/query-6d [:where 5])))
-  (is (= (list 'in '?keyword job/hero-keywords) (first (get-in job/query-6d [:where 1]))))
+  (is (= (list 'in '?keyword job/hero-keywords)
+         (first (get-in job/query-6d [:where 1]))))
   (let [sql (job/sql-6a "public" true :6d)]
-    (is (.contains sql "k.keyword IN ('superhero','sequel','second-part','marvel-comics','based-on-comic','tv-special','fight','violence')"))
+    (is
+      (.contains
+        sql
+        (str "k.keyword IN "
+             "('superhero','sequel','second-part','marvel-comics','based-on-com"
+             "ic','tv-special','fight','violence')")))
     (is (.contains sql "t.production_year > 2000"))))
 
 (deftest sql-retains-the-original-job-predicates
@@ -52,13 +68,16 @@
     (is (= width (count (get-in job/query-specs [variant :outputs]))))
     (is (= width (count (get-in job/query-specs [variant :query :find])))))
   (is (.contains (job/sql-query "public" true :6b) "t.production_year > 2014"))
-  (is (.contains (job/sql-query "public" true :17c) "SELECT MIN(n.name), MIN(n.name)"))
-  (is (.contains (job/sql-query "public" false :17c) "SELECT DISTINCT n.name, n.name"))
+  (is (.contains (job/sql-query "public" true :17c)
+                 "SELECT MIN(n.name), MIN(n.name)"))
+  (is (.contains (job/sql-query "public" false :17c)
+                 "SELECT DISTINCT n.name, n.name"))
   (is (.contains (job/sql-query "public" true :17d) "n.name LIKE '%Bert%'"))
   (let [sql (job/sql-query "quoted\"schema" true :20b)]
-    (doseq [clause ["\"quoted\"\"schema\".\"comp_cast_type\" AS cct1"
-                    "\"quoted\"\"schema\".\"comp_cast_type\" AS cct2"
-                    "chn.name NOT LIKE '%Sherlock%'"
-                    "(chn.name LIKE '%Tony%Stark%' OR chn.name LIKE '%Iron%Man%')"
-                    "cct1.id = cc.subject_id" "cct2.id = cc.status_id"]]
+    (doseq [clause
+            ["\"quoted\"\"schema\".\"comp_cast_type\" AS cct1"
+             "\"quoted\"\"schema\".\"comp_cast_type\" AS cct2"
+             "chn.name NOT LIKE '%Sherlock%'"
+             "(chn.name LIKE '%Tony%Stark%' OR chn.name LIKE '%Iron%Man%')"
+             "cct1.id = cc.subject_id" "cct2.id = cc.status_id"]]
       (is (.contains sql clause)))))

@@ -13,6 +13,8 @@
              "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
              "--enable-native-access=ALL-UNNAMED"
              "-Dclojure.compiler.direct-linking=true"]
-  :deploy-repositories [["clojars" {:url "https://repo.clojars.org"
-                                    :username :env/clojars_username :password :env/clojars_password
-                                    :sign-releases false}]])
+  :deploy-repositories [["clojars"
+                         {:url "https://repo.clojars.org"
+                          :username :env/clojars_username
+                          :password :env/clojars_password
+                          :sign-releases false}]])

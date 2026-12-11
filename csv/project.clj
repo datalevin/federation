@@ -6,6 +6,8 @@
                  [org.clojars.huahaiy/datalevin-federation-file "1.2.11"]
                  [datalevin "1.2.11" :scope "provided"]]
   :filespecs [{:type :path :path "../LICENSE"}]
-  :deploy-repositories [["clojars" {:url "https://repo.clojars.org"
-                                    :username :env/clojars_username :password :env/clojars_password
-                                    :sign-releases false}]])
+  :deploy-repositories [["clojars"
+                         {:url "https://repo.clojars.org"
+                          :username :env/clojars_username
+                          :password :env/clojars_password
+                          :sign-releases false}]])

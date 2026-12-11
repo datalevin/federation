@@ -1,6 +1,7 @@
 (ns ^:no-doc datalevin.federation.pattern
   "Match one source fact against a pattern clause's terms."
-  (:import [datalevin.utl QueryKey]))
+  (:import
+   [datalevin.utl QueryKey]))
 
 (set! *warn-on-reflection* true)
 
@@ -22,4 +23,5 @@
                                (QueryKey/equiv (get bound x) v))
                          bound)
                        (assoc bound x v)))))
-          bindings (map vector terms fact)))
+          bindings
+          (map vector terms fact)))
