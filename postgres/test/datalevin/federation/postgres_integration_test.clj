@@ -6043,3 +6043,55 @@
          (finally (spi/-close-session! session)))
     (is (released? ctl))
     (control/close! ctl)))
+
+(deftest bound-local-date-times-plan-across-native-joins
+  ;; Plan metadata is EDN, so bound java.time values must not ride in :plan.
+  (sql! (str "CREATE TABLE "
+             (table "stamped")
+             " (id bigint PRIMARY KEY, ts timestamp NOT NULL, city text,"
+             " state text)"))
+  (sql! (str "INSERT INTO "
+             (table "stamped")
+             " SELECT i, timestamp '2019-01-01' + (i % 365) * interval '1 day',"
+             " 'city' || (i % 50), 'S' || (i % 5)"
+             " FROM generate_series(1,2000) i"))
+  (let [path     (u/tmp-dir (str "federation-postgres-stamped-" (random-uuid)))
+        conn     (d/get-conn path
+                             {:spelling/city {:db/valueType :db.type/string}
+                              :spelling/state {:db/valueType :db.type/string}
+                              :spelling/place {:db/valueType :db.type/string}}
+                             {:background-sampling? false})
+        provider (pg/source (accept-relation "stamped"
+                                             {:txn/time "ts"
+                                              :txn/city "city"
+                                              :txn/state "state"})
+                            *profile*)
+        lo       (LocalDateTime/parse "2019-07-01T00:00")
+        hi       (LocalDateTime/parse "2020-01-01T00:00")
+        day      #(LocalDateTime/parse "2019-01-01T00:00")
+        expected (frequencies
+                   (for [i     (range 1 2001)
+                         :let  [ts (.plusDays ^LocalDateTime (day) (mod i 365))]
+                         :when (and (not (.isBefore ts lo))
+                                    (.isBefore ts hi))]
+                     (str "place" (mod (mod i 50) 10))))]
+    (try
+      (d/transact! conn
+                   (vec (for [i (range 50)]
+                          {:spelling/city (str "city" i)
+                           :spelling/state (str "S" (mod i 5))
+                           :spelling/place (str "place" (mod i 10))})))
+      (is (= expected
+             (into {}
+                   (d/q '[:find ?p (count ?t)
+                          :in $ $txn ?lo ?hi
+                          :where [$txn ?t :txn/time ?ts] [(>= ?ts ?lo)]
+                          [(< ?ts ?hi)] [$txn ?t :txn/city ?city]
+                          [$txn ?t :txn/state ?st] [?s :spelling/city ?city]
+                          [?s :spelling/state ?st] [?s :spelling/place ?p]]
+                        (d/db conn)
+                        provider
+                        lo
+                        hi))))
+      (is (zero? (:live-sessions (pg/statistics provider))))
+      (finally (d/close conn) (u/delete-files path)))))

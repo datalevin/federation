@@ -364,16 +364,37 @@
         cursor)
       (catch Throwable e (spi/release! token) (throw e)))))
 
-(defn- date-terms
+(def ^:private temporal-codecs
+  "Plan metadata must be immutable EDN, so bound and constant java.time
+  values travel as ISO-8601 text and are parsed back before compilation."
+  [[java.time.LocalDate :date #(java.time.LocalDate/parse %)]
+   [java.time.LocalDateTime :date-time #(java.time.LocalDateTime/parse %)]
+   [java.time.LocalTime :time #(java.time.LocalTime/parse %)]
+   [java.time.OffsetTime :offset-time #(java.time.OffsetTime/parse %)]
+   [java.time.OffsetDateTime
+    :offset-date-time
+    #(java.time.OffsetDateTime/parse %)]
+   [java.time.Instant :instant #(java.time.Instant/parse %)]])
+
+(defn- encode-temporal
+  [x]
+  (some (fn [[c kind]] (when (instance? c x) [kind (str x)])) temporal-codecs))
+
+(defn- decode-temporal
+  [[kind text]]
+  (some (fn [[_ k parse]] (when (= k kind) (parse text))) temporal-codecs))
+
+(defn- temporal-terms
   [clauses encode?]
   (letfn [(term [[tag x :as t]]
                 (cond (and encode?
-                           (= :const tag)
-                           (instance? java.time.LocalDate x))
-                      [::epoch-day (.toEpochDay ^java.time.LocalDate x)]
+                           (= :const tag))
+                      (if-let [encoded (encode-temporal x)]
+                        [::temporal encoded]
+                        t)
                       (and (not encode?)
-                           (= ::epoch-day tag))
-                      [:const (java.time.LocalDate/ofEpochDay (long x))]
+                           (= ::temporal tag))
+                      [:const (decode-temporal x)]
                       :else t))
           (clause [c]
                   (case (:kind c)
@@ -386,32 +407,30 @@
 
 (defn- portable-query
   [request fields]
-  (let [q       (select-keys request fields)
-        dates   (into {}
-                      (keep (fn [[v x]]
-                              (when (instance? java.time.LocalDate x)
-                                [v (.toEpochDay ^java.time.LocalDate x)])))
-                      (:bindings q))
-        clauses (date-terms (:clauses q) true)]
-    (if (and (empty? dates)
+  (let [q        (select-keys request fields)
+        temporal (into {}
+                       (keep (fn [[v x]]
+                               (when-let [encoded (encode-temporal x)]
+                                 [v encoded])))
+                       (:bindings q))
+        clauses  (temporal-terms (:clauses q) true)]
+    (if (and (empty? temporal)
              (= clauses (:clauses q)))
       q
       (assoc q
              :clauses clauses
-             :bindings (apply dissoc (:bindings q) (keys dates))
-             ::epoch-days dates))))
+             :bindings (apply dissoc (:bindings q) (keys temporal))
+             ::temporal-bindings temporal))))
 
 (defn- compile-relational!
   [ctl views request max-row-bytes decline-on-limit?]
-  (let [request (if-let [dates (::epoch-days request)]
+  (let [request (if-let [temporal (::temporal-bindings request)]
                   (-> request
-                      (update :clauses date-terms false)
+                      (update :clauses temporal-terms false)
                       (update :bindings
                               merge
-                              (update-vals dates
-                                           #(java.time.LocalDate/ofEpochDay
-                                              (long %))))
-                      (dissoc ::epoch-days))
+                              (update-vals temporal decode-temporal))
+                      (dissoc ::temporal-bindings))
                   request)
         n       (count (filter #(#{:pattern :optional} (:kind %))
                                (:clauses request)))]
