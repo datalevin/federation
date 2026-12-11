@@ -126,13 +126,13 @@
              more?)
         (let [n     (get-in context [:profile :fetch-size])
               ;; One prepared FETCH serves every page of the portal.
-              fetch (or (:fetch @state)
-                        (let [stmt (jdbc/statement context
-                                                   (str "FETCH FORWARD " n
-                                                        " FROM " portal)
-                                                   [])]
-                          (swap! state assoc :fetch stmt)
-                          stmt))
+              fetch #(or (:fetch @state)
+                         (let [stmt (jdbc/statement context
+                                                    (str "FETCH FORWARD " n
+                                                         " FROM " portal)
+                                                    [])]
+                           (swap! state assoc :fetch stmt)
+                           stmt))
               rows  (jdbc/query-statement!
                       context
                       :fetch
@@ -478,6 +478,24 @@
                          (assoc query :input-bindings (:bindings open))
                          (get-in context [:profile :max-row-bytes])
                          false)]
+          (when-not compiled
+            ;; The compiler refuses a statement past 65535 parameters. Report
+            ;; key rows beyond the advertised per-statement maximum as a
+            ;; limit, checked only on this failure path.
+            (let [bindings (:bindings open)
+                  one      (when (< 1 (count bindings))
+                             (compile-relational!
+                               (:control request)
+                               accepted
+                               (assoc query
+                                      :input-bindings
+                                      (subvec bindings 0 1))
+                               (get-in context [:profile :max-row-bytes])
+                               false))]
+              (when (and one
+                         (> (count bindings)
+                            (relational/fragment-binding-rows one query)))
+                (fail! :query-source/limit :open))))
           (ensure! (and compiled
                         (= (:columns open) (:columns compiled)))
                    :open)
@@ -773,7 +791,9 @@
                                    :acquisition
                                    (str "FETCH FORWARD " n " FROM " portal)
                                    []
-                                   #(plan/read-row accepted query %))
+                                   #(plan/read-row accepted query %)
+                                   n
+                                   nil)
                  out  (reduce (fn [out row]
                                 (jdbc/check! context)
                                 (let [key (mapv row (pm/key-columns accepted))]

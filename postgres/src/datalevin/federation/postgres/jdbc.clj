@@ -320,16 +320,19 @@
                          (update :elapsed-ns + (- (System/nanoTime) started)))))
                   (close! permit)))))
 
+(defn- query-timeout!
+  "Keep the driver as a fallback and give the server time to report its
+  reason before the driver's whole-second cancellation can race it."
+  [context ^PreparedStatement stmt]
+  (.setQueryTimeout stmt
+                    (int (inc (quot (+ 999 (statement-timeout-ms context))
+                                    1000)))))
+
 (defn statement
   ^PreparedStatement [{:keys [connection] :as context} sql params]
   (let [stmt (.prepareStatement ^Connection connection sql)]
     (try
-      ;; Keep the driver as a fallback and give the server time to report
-      ;; its reason before the driver's whole-second cancellation can race
-      ;; it.
-      (.setQueryTimeout stmt
-                        (int (inc (quot (+ 999 (statement-timeout-ms context))
-                                        1000))))
+      (query-timeout! context stmt)
       (doseq [[i x] (map-indexed vector params)]
         (.setObject stmt (inc (int i)) x))
       stmt
@@ -362,9 +365,15 @@
                 (read-rows context phase stmt read-row maximum)))))
 
 (defn query-statement!
-  "Run a statement the caller prepared and owns, such as a repeated FETCH."
-  [context phase stmt read-row maximum]
-  (request! context phase #(read-rows context phase stmt read-row maximum)))
+  "Run a statement the caller owns and reuses, such as a repeated FETCH.
+  `prepare` returns it inside the request, so preparation errors are
+  translated. Each run resets the timeout to the time left now."
+  [context phase prepare read-row maximum]
+  (request! context
+            phase
+            #(let [stmt (prepare)]
+               (query-timeout! context stmt)
+               (read-rows context phase stmt read-row maximum))))
 
 (defn begin!
   "Establish one transaction-local authorization and decoding context."

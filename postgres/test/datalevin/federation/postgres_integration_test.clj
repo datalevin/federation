@@ -5939,3 +5939,107 @@
         (is (= 3 (- (:external-requests @metrics) requests)))
         (is (= before (setting))))
       (.rollback connection))))
+
+(deftest captures-pages-larger-than-the-default-row-maximum
+  (sql! (str "CREATE VIEW "
+             (table "wide_capture")
+             " AS SELECT i::bigint AS id, i AS v"
+             " FROM generate_series(1,3000) i"))
+  (let [provider (pg/source (accept-relation "wide_capture"
+                                             {:row/value "v"}
+                                             {:key-columns ["id"]})
+                            (assoc *profile* :fetch-size 4096))]
+    (is (= 3000
+           (count (d/q '[:find ?v :in $p :where [$p _ :row/value ?v]]
+                       provider))))
+    (is (zero? (:live-sessions (pg/statistics provider))))))
+
+(deftest reused-statements-reset-timeouts-and-translate-preparation-errors
+  (with-open [conn (DriverManager/getConnection (:jdbc-url *profile*))]
+    (let [context  {:connection conn
+                    :profile (jdbc/profile! (assoc *profile*
+                                                   :statement-timeout-ms
+                                                   5000))
+                    :cancelled (atom false)}
+          stmt     (.prepareStatement conn "SELECT 1")
+          prepared (atom 0)
+          prepare  #(do (swap! prepared inc) stmt)
+          decode   #(.getInt ^java.sql.ResultSet % 1)]
+      (try (.setQueryTimeout stmt 1000)
+           (is (= [1] (jdbc/query-statement! context :fetch prepare decode 1)))
+           ;; 5000 ms leaves the server one second to report its reason.
+           (is (= 6 (.getQueryTimeout stmt)))
+           (is (= 1 @prepared))
+           (is (= :query-source/snapshot-lost
+                  (category
+                    #(jdbc/query-statement!
+                       context
+                       :fetch
+                       (fn [] (throw (java.sql.SQLException. "closed" "08003")))
+                       decode
+                       1))))
+           (finally (.close stmt))))))
+
+(deftest fragment-key-rows-past-the-parameter-limit-fail-as-a-limit
+  (let [provider   (source)
+        ctl        (control/create {:limits {:binding-rows 8192
+                                                 :binding-bytes
+                                                 (* 64 1024 1024)}})
+        request    (request provider ctl)
+        descriptor (spi/-source-info provider)
+        inputs     (mapv #(hash-map :variable (symbol (str "?k" %))
+                                    :type :long
+                                    :nullable? false)
+                         (range 9))
+        columns    [{:variable '?title :type :string :nullable? false}]
+        planned    (spi/-plan-relational-fragment
+                     provider
+                     (merge request
+                            {:mode :relational-fragment
+                             :semantics-version 1
+                             :sources [{:symbol '$p :descriptor descriptor}]
+                             :bindings {}
+                             :with []
+                             :columns columns
+                             :inputs inputs
+                             :find [{:kind :variable :variable '?title}]
+                             :clauses [{:id 0
+                                        :kind :pattern
+                                        :source-symbol '$p
+                                        :terms '[[:var ?e] [:const :order/owner]
+                                                 [:var ?k0]]}
+                                       {:id 1
+                                        :kind :pattern
+                                        :source-symbol '$p
+                                        :terms '[[:var ?e] [:const :order/title]
+                                                 [:var ?title]]}]}))
+        maximum    (get-in planned [:constraints :max-binding-rows])
+        session    (spi/-open-session provider request)
+        open       (fn [n]
+                     (spi/-open-relational-fragment-cursor
+                       session
+                       (merge
+                         (select-keys request
+                                      [:control :query-id :spi-version
+                                       :features :authorization :consistency
+                                       :limits])
+                         {:source-symbol '$p
+                          :region-id 0
+                          :scope-id (get-in descriptor [:scope :id])
+                          :definition-fingerprint (:definition-fingerprint
+                                                    descriptor)
+                          :alternative-id "relational-fragment"
+                          :plan (:plan planned)
+                          :columns columns
+                          :bindings (mapv (fn [i]
+                                            {:binding-id i
+                                             :values (into [7] (repeat 8 i))})
+                                          (range n))})))]
+    (is (< maximum 8192))
+    (try (is (= :query-source/limit (category #(open (inc maximum)))))
+         (let [cursor (open maximum)]
+           (try (is (seq (:rows (consume cursor ctl {:columns columns} false))))
+                (finally (spi/-close-cursor! cursor))))
+         (finally (spi/-close-session! session)))
+    (is (released? ctl))
+    (control/close! ctl)))
