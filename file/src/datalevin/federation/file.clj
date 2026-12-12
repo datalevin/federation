@@ -131,15 +131,36 @@
                              (seq (second expression))
                              (every? #(or (string? %) (keyword? %))
                                      (second expression)))
+                  :record-ordinal (or (= 1 (count expression))
+                                      (and (= 2 (count expression))
+                                           (contains? #{0 1}
+                                                      (second expression))))
                   false))
            :descriptor))
 
+(defn- ordinal-expression?
+  [expression]
+  (= :record-ordinal (first expression)))
+
 (defn- attributes!
   [adapter export attributes]
-  (doseq [attribute (vals attributes)]
-    (expression! (get-in attribute [:extraction :expression]))
-    (if-let [validate! (:validate-attribute! adapter)]
-      (validate! export attribute)
+  (doseq [attribute (vals attributes)
+          :let      [expression (get-in attribute
+                                        [:extraction :expression])]]
+    (expression! expression)
+    (cond
+      ;; The record's position is a long in every format, never converted.
+      (ordinal-expression? expression)
+      (ensure! (and (= :value (get-in attribute [:extraction :shape]))
+                    (= :long (:type attribute))
+                    (= :one (:cardinality attribute))
+                    (= {:version 1} (:conversion attribute)))
+               :descriptor)
+
+      (:validate-attribute! adapter)
+      ((:validate-attribute! adapter) export attribute)
+
+      :else
       (ensure! (= {:version 1} (:conversion attribute)) :descriptor))))
 
 (defn accept-mapping
@@ -147,7 +168,9 @@
   Required declaration keys: :relation-id, :source-instance-id, :domain,
   :identity-epoch, :identity-attribute, :scope, and F0 :attributes contracts.
   Field/path extraction preserves EDN types; conversion version 1 does no casts.
-  Identity is [export-token, one-based data-record ordinal]."
+  Identity is [export-token, one-based data-record ordinal]. An attribute
+  can expose the ordinal as a :long with [:record-ordinal base], where base
+  is 1 (the default, as in identity) or 0."
   ([declaration export] (accept-mapping declaration export edn-lines))
   ([declaration export adapter]
    (manifest! adapter export)
@@ -206,9 +229,10 @@
     compiled))
 
 (defn- extract
-  [row expression]
+  [row ordinal expression]
   (case (first expression)
     :field (get row (second expression))
+    :record-ordinal (- (long ordinal) (- 1 (long (get expression 1 1))))
     :path (reduce (fn [current key]
                     (cond (nil? current) (reduced nil)
                           (map? current) (get current key)
@@ -222,8 +246,12 @@
         attributes (get-in compiled [:accepted :attributes])]
     (fn [token ordinal row attribute]
       (try (if-let [contract (get attributes attribute)]
-             (let [raw (extract row (get-in contract [:extraction :expression]))
-                   v   (if convert (convert contract raw) raw)]
+             (let [expression (get-in contract [:extraction :expression])
+                   raw        (extract row ordinal expression)
+                   v          (if (and convert
+                                       (not (ordinal-expression? expression)))
+                                (convert contract raw)
+                                raw)]
                (projector [token ordinal] {attribute v} #{attribute}))
              (projector [token ordinal] {} #{}))
            (catch clojure.lang.ExceptionInfo e

@@ -206,3 +206,70 @@
         (is (= 1 (count (d/q query provider))))
         (is (= 2500 (:validated-records (file/statistics provider))))
         (is (zero? (:live-spools (file/statistics provider))))))))
+
+(deftest record-ordinals-are-positions-in-every-format
+  ;; Three exports of the same records with no id field. Position is the
+  ;; data-record ordinal: the CSV header is not a record.
+  (let [names   ["Ada" "Grace" "Edsger"]
+        formats
+        {:edn   [(fn [f]
+                   (spit f (apply str (map #(str (pr-str {:name %}) "\n")
+                                           names))))
+                 file/manifest file/accept-mapping file/source :name]
+         :csv   [(fn [f]
+                   (spit f (apply str "name\n" (map #(str % "\n") names))))
+                 csv/manifest csv/accept-mapping csv/source "name"]
+         :jsonl [(fn [f]
+                   (spit f (apply str (map #(str "{\"name\":\"" % "\"}\n")
+                                           names))))
+                 jsonl/manifest jsonl/accept-mapping jsonl/source "name"]}
+        conn    (d/get-conn (path "native")
+                            {:owner/position {:db/valueType :db.type/long}})]
+    (try
+      (d/transact! conn [{:owner/position 0 :owner/card "c0"}
+                         {:owner/position 2 :owner/card "c2"}])
+      (doseq [[fmt [write! manifest accept source field]] formats]
+        (testing (name fmt)
+          (let [filename (path (str "people." (name fmt)))
+                _        (write! filename)
+                export   (manifest filename (random-uuid))
+                accepted (accept
+                           (declaration
+                             {:import/name (attr :string [:field field])
+                              :import/position (attr :long
+                                                     [:record-ordinal 0])
+                              :import/ordinal (attr :long
+                                                    [:record-ordinal])})
+                           export)
+                people   (source accepted (profile filename))]
+            (is (= #{["Ada" 0 1] ["Grace" 1 2] ["Edsger" 2 3]}
+                   (d/q '[:find ?name ?pos ?n :in $p :where
+                          [$p ?e :import/name ?name]
+                          [$p ?e :import/position ?pos]
+                          [$p ?e :import/ordinal ?n]]
+                        people)))
+            (is (= #{["Grace"]}
+                   (d/q '[:find ?name :in $p ?pos :where
+                          [$p ?e :import/position ?pos]
+                          [$p ?e :import/name ?name]]
+                        people 1)))
+            (is (= #{["Ada" "c0"] ["Edsger" "c2"]}
+                   (d/q '[:find ?name ?card :in $ $p :where
+                          [?o :owner/position ?pos] [?o :owner/card ?card]
+                          [$p ?e :import/position ?pos]
+                          [$p ?e :import/name ?name]]
+                        @conn people)))
+            (doseq [bad [(attr :long [:record-ordinal 2])
+                         (attr :string [:record-ordinal])
+                         (attr :long [:record-ordinal 0 1])
+                         (assoc (attr :long [:record-ordinal])
+                                :conversion {:version 1 :empty :keep})
+                         (assoc (attr :long [:record-ordinal])
+                                :extraction {:shape :elements
+                                             :expression [:record-ordinal]}
+                                :cardinality :many)]]
+              (is (= :query-source/invalid
+                     (category #(accept (declaration {:import/position bad})
+                                        export)))
+                  (pr-str bad))))))
+      (finally (d/close conn)))))

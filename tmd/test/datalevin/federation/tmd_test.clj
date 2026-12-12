@@ -334,6 +334,63 @@
                     provider
                     -0.0)))))))
 
+(deftest constant-identity-lookups-respect-equivalence
+  ;; Pattern constants match by equivalence; the strict identity index
+  ;; would return only one of two equivalent keys, so unsafe key types
+  ;; keep the scan. Bound variables stay strict.
+  (let [names (fn [provider where]
+                (set (map first (d/q {:find '[?name] :in '[$s]
+                                      :where where}
+                                     provider))))
+        named {:person/name {:column :name :type :string}}
+        decs  (source (ds/->dataset {:id [1.00M 1.0M] :name ["a" "b"]})
+                      (assoc definition
+                             :key [{:column :id :type :bigdec}]
+                             :attributes named))
+        dbls  (source (ds/->dataset {:id [0.0 -0.0] :name ["pos" "neg"]})
+                      (assoc definition
+                             :key [{:column :id :type :double}]
+                             :attributes named))]
+    (is (= #{"a" "b"}
+           (names decs '[[$s ?e :person/id 1.0M]
+                         [$s ?e :person/name ?name]])))
+    (is (= #{"a" "b"}
+           (names decs '[[$s ?e :person/id ?id]
+                         [$s ?e :person/name ?name] [(= ?id 1.0M)]])))
+    (is (= #{"b"}
+           (set (map first (d/q '[:find ?name :in $s ?id :where
+                                  [$s ?e :person/id ?id]
+                                  [$s ?e :person/name ?name]]
+                                decs 1.0M))))
+        "a bound variable keeps strict query-key equality")
+    (let [entity (first (first (filter #(= 1 (.scale ^java.math.BigDecimal
+                                                    (second %)))
+                                       (d/q '[:find ?e ?id :in $s :where
+                                              [$s ?e :person/id ?id]]
+                                            decs))))]
+      (is (= #{"b"} (names decs [['$s entity :person/name '?name]]))
+          "a constant reference denotes its exact encoded key"))
+    (is (= #{"pos" "neg"}
+           (names dbls '[[$s ?e :person/id 0.0]
+                         [$s ?e :person/name ?name]])))
+    (is (= #{"neg"}
+           (set (map first (d/q '[:find ?name :in $s ?id :where
+                                  [$s ?e :person/id ?id]
+                                  [$s ?e :person/name ?name]]
+                                dbls -0.0)))))))
+
+(deftest repeated-identity-clauses-plan-distinct-lookups
+  (let [provider (source (ds/->dataset {:id [1 2] :name ["Ada" "Grace"]})
+                         (assoc definition
+                                :attributes
+                                {:person/name {:column :name
+                                               :type :string}}))
+        q        '[:find ?name :in $s ?x ?y :where
+                   [$s ?e :person/id ?x] [$s ?e :person/id ?y]
+                   [$s ?e :person/name ?name]]]
+    (is (= #{"Ada"} (set (map first (d/q q provider 1 1)))))
+    (is (empty? (d/q q provider 1 2)))))
+
 (deftest rejects-unsigned-64-bit-longs
   (is (= [:query-source/invalid :acquisition]
          (error-kind

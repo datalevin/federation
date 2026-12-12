@@ -312,23 +312,27 @@
              phase))))
 
 (defn request!
-  "Admit a real round trip. The callback fully consumes its bounded result."
-  [{:keys [limiter metrics] :as context} phase f]
-  (check! context)
-  (let [started (when (:request-observation context) (System/nanoTime))
-        permit  (when limiter (spi/acquire-request! limiter))]
-    (when metrics (swap! metrics update :external-requests inc))
-    (try (let [result (f)]
-           (check! context)
-           result)
-         (catch SQLException e (translate! context phase e))
-         (finally (when started
-                    (swap! (:request-observation context)
-                      #(->
-                         %
-                         (update :count inc)
-                         (update :elapsed-ns + (- (System/nanoTime) started)))))
-                  (close! permit)))))
+  "Admit a real round trip. The callback fully consumes its bounded result.
+  Options {:continuation? true} mark the next page of an open portal, which
+  observes concurrency and rate but is not counted as an external request."
+  ([context phase f] (request! context phase f nil))
+  ([{:keys [limiter metrics] :as context} phase f options]
+    (check! context)
+    (let [started (when (:request-observation context) (System/nanoTime))
+          permit  (when limiter (spi/acquire-request! limiter options))]
+      (when metrics (swap! metrics update :external-requests inc))
+      (try (let [result (f)]
+             (check! context)
+             result)
+           (catch SQLException e (translate! context phase e))
+           (finally (when started
+                      (swap! (:request-observation context)
+                        #(->
+                           %
+                           (update :count inc)
+                           (update :elapsed-ns
+                                   + (- (System/nanoTime) started)))))
+                    (close! permit))))))
 
 (defn- query-timeout!
   "Keep the driver as a fallback and give the server time to report its
@@ -377,22 +381,28 @@
   ([context phase sql params read-row]
    (query! context phase sql params read-row 2048 nil))
   ([context phase sql params read-row maximum fetch-size]
+   (query! context phase sql params read-row maximum fetch-size nil))
+  ([context phase sql params read-row maximum fetch-size options]
    (request! context
              phase
              #(with-open [stmt (statement context sql params)]
                 (when (some? fetch-size) (.setFetchSize stmt (int fetch-size)))
-                (read-rows context phase stmt read-row maximum)))))
+                (read-rows context phase stmt read-row maximum))
+             options)))
 
 (defn query-statement!
   "Run a statement the caller owns and reuses, such as a repeated FETCH.
   `prepare` returns it inside the request, so preparation errors are
   translated. Each run resets the timeout to the time left now."
-  [context phase prepare read-row maximum]
-  (request! context
-            phase
-            #(let [stmt (prepare)]
-               (query-timeout! context stmt)
-               (read-rows context phase stmt read-row maximum))))
+  ([context phase prepare read-row maximum]
+   (query-statement! context phase prepare read-row maximum nil))
+  ([context phase prepare read-row maximum options]
+   (request! context
+             phase
+             #(let [stmt (prepare)]
+                (query-timeout! context stmt)
+                (read-rows context phase stmt read-row maximum))
+             options)))
 
 (defn begin!
   "Establish one transaction-local authorization and decoding context."

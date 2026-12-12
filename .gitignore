@@ -20,3 +20,6 @@ checkouts/
 /doc/experiments/
 /doc/baselines/
 __pycache__/
+/benchmarks/cards/.work/
+/benchmarks/mobility/.work/
+/benchmarks/music/.work/

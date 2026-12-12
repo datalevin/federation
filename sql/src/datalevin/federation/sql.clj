@@ -160,7 +160,7 @@
                                {:value-filter v})))))
 
 (def ^:private comparisons {:< "<" :<= "<=" :> ">" :>= ">=" := "="})
-(def ^:private reversed {:< :> :<= :>= :> :< :>= :<= := := :in :in :like :like})
+(def ^:private reversed {:< :> :<= :>= :> :< :>= :<= := := :in :in})
 
 (defn- prefilter
   "A SQL condition selecting at least the rows whose column value satisfies
@@ -202,10 +202,17 @@
                      (every? equality? x))
             (let [xs (vec (distinct x))]
               [(str c " IN (" (str/join ", " (repeat (count xs) "?")) ")") xs]))
-      ;; SQLite LIKE also ignores ASCII case, which only selects more rows.
+      ;; SQLite LIKE also ignores ASCII case, which only selects more
+      ;; rows. Its matcher stops at an embedded NUL, though, where core's
+      ;; matcher continues: rows holding a NUL pass through to the
+      ;; residual instead of being discarded here.
       :like (when (= :string type)
               (when-let [p (rel/like-pattern x)]
-                [(str c " LIKE ? ESCAPE '!'") [p]]))
+                (if (= :sqlite (:provider engine))
+                  [(str "(" c " LIKE ? ESCAPE '!'"
+                        " OR instr(" c ", char(0)) > 0)")
+                   [p]]
+                  [(str c " LIKE ? ESCAPE '!'") [p]])))
       nil)))
 
 (defn- prefilters
@@ -296,7 +303,12 @@
                        (merge base
                               path
                               {:anchor anchor
-                               :id (keyword (name (:kind path)) suffix)}))))
+                               :id (keyword (name (:kind path))
+                                            (str suffix
+                                                 (when (= :value-lookup
+                                                          (:kind path))
+                                                   (str "-"
+                                                        (:id anchor)))))}))))
           (concat [[{:kind :attribute-enumeration :requires []} anchor]
                    [(lookup request
                             (first terms)

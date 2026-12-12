@@ -6369,3 +6369,93 @@
         (is (.contains (apply str (run (str "EXPLAIN SELECT 1" from)
                                        (map second params)))
                        "cstring"))))))
+
+(deftest cross-temporal-joins-fall-back-to-core-equality
+  ;; date and timestamptz share the :data logical type, but their Java
+  ;; representations are distinct in core. SQL would coerce a date to
+  ;; midnight timestamptz, so mixed comparisons must not delegate.
+  (sql! (str "CREATE TABLE "
+             (table "temporal_mix")
+             " (id bigint PRIMARY KEY, d date, at timestamptz,"
+             " d2 date, at2 timestamptz)"))
+  (sql! (str "INSERT INTO "
+             (table "temporal_mix")
+             " VALUES (1, date '2024-01-01',"
+             " timestamptz '2024-01-01 00:00:00+00',"
+             " date '2024-01-01',"
+             " timestamptz '2024-01-01 00:00:00+00')"))
+  (let [accepted (pg/accept-mapping
+                   (pg/discover *profile* [*schema* "temporal_mix"])
+                   {:source-instance-id unit/source-id
+                    :relation-id :test/temporal-mix
+                    :identity-attribute :o/id
+                    :attributes {:o/day "d" :o/day2 "d2"
+                                 :o/stamp "at" :o/stamp2 "at2"}})
+        auto     (pg/source accepted *profile*)
+        core     (pg/source accepted
+                             (assoc *profile* :relational? false))
+        both     (fn [q] [(set (d/q q core)) (set (d/q q auto))])]
+    (doseq [q ['{:find [?x] :in [$p]
+                 :where [[$p ?e :o/day ?x] [$p ?e :o/stamp ?x]]}
+               '{:find [?e] :in [$p]
+                 :where [[$p ?e :o/day ?d] [$p ?e :o/stamp ?t]
+                         [(= ?d ?t)]]}]]
+      (is (= [#{} #{}] (both q))))
+    (doseq [operator '[= not= < <= > >=]
+            :let [q {:find '[?e] :in '[$p]
+                     :where [['$p '?e :o/day '?d]
+                             ['$p '?e :o/stamp '?t]
+                             [(list operator '?d '?t)]]}]]
+      (let [[expected actual] (both q)]
+        (is (= expected actual))))
+    (doseq [q ['{:find [?x] :in [$p]
+                 :where [[$p ?e :o/day ?x] [$p ?e :o/day2 ?x]]}
+               '{:find [?e] :in [$p]
+                 :where [[$p ?e :o/stamp ?t] [$p ?e :o/stamp2 ?u]
+                         [(= ?t ?u)]]}]]
+      (let [[expected actual] (both q)]
+        (is (= expected actual))
+        (is (seq expected))))))
+
+(deftest portal-pages-do-not-spend-external-requests
+  ;; 5,000 rows are about 40 pages of 128. Only the requests that start work
+  ;; (setup, DECLARE) count against :external-requests; the pages wait for
+  ;; concurrency like any request but are continuations.
+  (sql! (str "CREATE TABLE " (table "pages")
+             " (id bigint PRIMARY KEY, v text)"))
+  (sql! (str "INSERT INTO " (table "pages")
+             " SELECT i, 'v' || i FROM generate_series(1, 5000) i"))
+  (let [provider (pg/source (accept-relation "pages" {:page/v "v"})
+                            *profile*)
+        q        {:find '[?e ?v]
+                  :in '[$p]
+                  :where '[[$p ?e :page/v ?v]]
+                  :query-source {:limits {:external-requests 16}}}]
+    (is (= 5000 (count (d/q q provider))))
+    (is (= :query-source/limit
+           (category #(d/q (assoc-in q [:query-source :limits
+                                        :external-requests]
+                                     1)
+                           provider))))))
+
+(deftest negations-built-as-seqs-plan-like-lists
+  ;; Clauses built in code are often seqs (list*, cons, concat), not lists.
+  ;; The native parser accepts them, so federated queries do too.
+  (sql! (str "CREATE TABLE " (table "notes")
+             " (id bigint PRIMARY KEY, v text, note text)"))
+  (sql! (str "INSERT INTO " (table "notes") " VALUES"
+             " (1, 'a', NULL), (2, 'b', 'x'), (3, 'c', NULL)"))
+  (let [provider (pg/source (accept-relation "notes"
+                                             {:note/v "v" :note/note "note"})
+                            *profile*)
+        absent   '[[$p ?e :note/note _]]
+        listed   '{:find [?v] :in [$p]
+                   :where [[$p ?e :note/v ?v] (not [$p ?e :note/note _])]}]
+    (is (= #{["a"] ["c"]} (d/q listed provider)))
+    (doseq [clause [(list* 'not absent)
+                    (cons 'not absent)
+                    (concat '(not) absent)]]
+      (is (= #{["a"] ["c"]}
+             (d/q (assoc listed :where ['[$p ?e :note/v ?v] clause])
+                  provider))
+          (pr-str (class clause))))))

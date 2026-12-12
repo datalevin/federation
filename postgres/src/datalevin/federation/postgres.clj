@@ -148,7 +148,9 @@
                                             projection
                                             rs
                                             (if inputs 1 0)))]))
-                      n)]
+                      n
+                      ;; DECLARE opened the portal as a counted request.
+                      {:continuation? true})]
           (swap! metrics update :read-rows + (count rows))
           (swap! state assoc :remaining (seq rows) :more? (= n (count rows)))
           (recur))
@@ -812,7 +814,9 @@
                                    []
                                    #(plan/read-row accepted query %)
                                    n
-                                   nil)
+                                   nil
+                                   ;; DECLARE was the counted request.
+                                   {:continuation? true})
                  out  (reduce (fn [out row]
                                 (jdbc/check! context)
                                 (let [key (mapv row (pm/key-columns accepted))]

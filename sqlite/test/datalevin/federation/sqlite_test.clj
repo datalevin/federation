@@ -415,6 +415,14 @@
           (map #(get-in % [:metrics :read-rows])
                (:cursors (apply d/explain {:run? true} q source args)))))
 
+(deftest repeated-identity-clauses-plan-distinct-lookups
+  (let [source (sqlite/source (orders) *profile*)
+        q      '[:find ?title :in $s ?x ?y :where
+                 [$s ?e :order/id ?x] [$s ?e :order/id ?y]
+                 [$s ?e :order/title ?title]]]
+    (is (= #{"Ada"} (set (map first (d/q q source 1 1)))))
+    (is (empty? (d/q q source 1 2)))))
+
 (deftest fuses-patterns-on-one-entity
   (sql!
     (str "CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT, nick TEXT, "
@@ -516,6 +524,39 @@
     (testing "SQLite LIKE ignores case, so core removes its extra rows"
       (is (= #{"apple"} (words '(like ?w "app%"))))
       (is (= 2 (second (pushed '(like ?w "app%"))))))))
+
+(deftest like-prefilters-keep-reversed-and-nul-matches
+  ;; (like "Ada" ?pat) is not reversible by swapping the operator: the
+  ;; constant is the subject and the column holds patterns, so no
+  ;; prefilter may be pushed for it. SQLite's LIKE also stops at an
+  ;; embedded NUL where core's matcher continues, so NUL rows pass
+  ;; through to the residual.
+  (sql! (str "CREATE TABLE titles (id INTEGER PRIMARY KEY, title TEXT)")
+        (str "INSERT INTO titles VALUES (1, 'Ada'), (2, 'xyz'), "
+             "(3, 'Ada' || char(0) || 'xyz')")
+        "CREATE TABLE patterns (id INTEGER PRIMARY KEY, pat TEXT)"
+        "INSERT INTO patterns VALUES (1, 'A%'), (2, 'B%'), (3, 'Ada')")
+  (let [titles   (sqlite/source (accept "titles" :test/titles
+                                        :t/id {:t/title "title"})
+                                *profile*)
+        patterns (sqlite/source (accept "patterns" :test/patterns
+                                        :p/id {:p/pat "pat"})
+                                *profile*)]
+    (is (= #{"Ada" "A%"}
+           (set (map first (d/q '[:find ?pat :in $s :where
+                                  [$s ?e :p/pat ?pat] [(like "Ada" ?pat)]]
+                                patterns)))))
+    (is (= #{"xyz" "Ada\u0000xyz"}
+           (set (map first (d/q '[:find ?title :in $s :where
+                                  [$s ?e :t/title ?title]
+                                  [(like ?title "%xyz")]]
+                                titles))))
+        "rows holding a NUL reach the core residual")
+    (is (= #{"Ada" "Ada\u0000xyz"}
+           (set (map first (d/q '[:find ?title :in $s :where
+                                  [$s ?e :t/title ?title]
+                                  [(like ?title "Ada%")]]
+                                titles)))))))
 
 (deftest estimates-come-from-the-table-row-count
   (let [source   (sqlite/source (orders) *profile*)

@@ -479,6 +479,120 @@
                             (str "r0.\"title\" "
                                  (if (= := operator) "=" "IN")))))))))
 
+(deftest
+  relational-temporal-comparisons-need-matching-physical-types
+  (let [cat      (update catalog
+                         :columns
+                         merge
+                         {"day"    {:type "date" :type-id 1082
+                                    :not-null? true}
+                          "day2"   {:type "date" :type-id 1082
+                                    :not-null? true}
+                          "stamp"  {:type "timestamptz" :type-id 1184
+                                    :not-null? true}
+                          "stamp2" {:type "timestamptz" :type-id 1184
+                                    :not-null? true}
+                          "ts"     {:type "timestamp" :type-id 1114
+                                    :not-null? true}})
+        accepted (pg/accept-mapping cat
+                     (assoc declaration
+                            :attributes {:order/day "day"
+                                         :order/day2 "day2"
+                                         :order/stamp "stamp"
+                                         :order/stamp2 "stamp2"
+                                         :order/ts "ts"}))
+        pattern  (fn [id attribute variable]
+                   {:id            id
+                    :kind          :pattern
+                    :source-symbol '$p
+                    :terms         [[:var '?e] [:const attribute]
+                                    [:var variable]]})
+        compile  (fn [clauses variable]
+                   (relational/compile-query
+                     {'$p accepted}
+                     {:mode              :relational
+                      :semantics-version 1
+                      :sources           [{:symbol '$p}]
+                      :clauses           clauses
+                      :bindings          {}
+                      :find              [{:kind     :aggregate
+                                            :operator :count
+                                            :variable variable}]
+                      :with              []
+                      :columns           [{:variable  '?n
+                                           :type      :long
+                                           :nullable? false}]}
+                     4096))
+        var-var  (fn [a b operator]
+                   (compile [(pattern 0 a '?a)
+                             (pattern 1 b '?b)
+                             {:id       2
+                              :kind     :predicate
+                              :operator operator
+                              :args     '[[:var ?a] [:var ?b]]}]
+                            '?a))]
+    (is (nil? (compile [(pattern 0 :order/day '?x)
+                        (pattern 1 :order/stamp '?x)]
+                       '?x)))
+    (doseq [[a b]    [[:order/day :order/stamp]
+                      [:order/stamp :order/day]
+                      [:order/day :order/ts]
+                      [:order/ts :order/day]
+                      [:order/stamp :order/ts]
+                      [:order/ts :order/stamp]]
+            operator [:= :not=]]
+      (is (nil? (var-var a b operator))))
+    (doseq [[a b]    [[:order/day :order/stamp]
+                      [:order/stamp :order/day]]
+            operator [:< :<= :> :>=]]
+      (is (nil? (var-var a b operator))))
+    (doseq [[a b] [[:order/day :order/day2]
+                   [:order/stamp :order/stamp2]
+                   [:order/ts :order/ts]]]
+      (is (some? (var-var a b :=))))
+    (doseq [[a b]    [[:order/day :order/day2]
+                      [:order/stamp :order/stamp2]]
+            operator [:< :<= :> :>=]]
+      (is (some? (var-var a b operator))))
+    (doseq [[attribute value operator]
+            [[:order/day
+              (java.time.Instant/parse "2024-01-01T00:00:00Z") :=]
+             [:order/day
+              (java.time.Instant/parse "2024-01-01T00:00:00Z") :<]
+             [:order/stamp
+              (java.time.LocalDate/parse "2024-01-01") :=]
+             [:order/stamp
+              (java.time.LocalDate/parse "2024-01-01") :<]
+             [:order/ts
+              (java.time.LocalDate/parse "2024-01-01") :=]
+             [:order/stamp
+              (java.time.LocalDateTime/parse "2024-01-01T00:00") :=]]
+            :let [predicate {:id       1
+                             :kind     :predicate
+                             :operator operator
+                             :args     [[:var '?a] [:const value]]}]]
+      (is (nil? (compile [(pattern 0 attribute '?a) predicate] '?a))))
+    (doseq [[attribute value]
+            [[:order/day (java.time.LocalDate/parse "2024-01-01")]
+             [:order/stamp
+              (java.time.Instant/parse "2024-01-01T00:00:00Z")]
+             [:order/ts
+              (java.time.LocalDateTime/parse "2024-01-01T00:00")]]]
+      (is (some? (compile [(pattern 0 attribute '?a)
+                           {:id       1
+                            :kind     :predicate
+                            :operator :=
+                            :args     [[:var '?a] [:const value]]}]
+                          '?a))))
+    (is (nil? (compile [{:id            0
+                         :kind          :pattern
+                         :source-symbol '$p
+                         :terms         [[:var '?e]
+                                         [:const :order/day]
+                                         [:const (java.time.Instant/parse
+                                                   "2024-01-01T00:00:00Z")]]}]
+                        '?e)))))
+
 (deftest selective-dependent-preferences-use-graph-roles-rather-than-query-names
   (let [type    (get-in accepted [:identity :type])
         view    (pg/accept-mapping

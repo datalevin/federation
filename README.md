@@ -267,5 +267,8 @@ POSTGRES_TEST_URL='jdbc:postgresql://localhost:5432/federation_test?user=postgre
   the federation planner across two PostgreSQL sources.
 - [JOB baselines](benchmarks/job/README.md) compare single-source execution
   with PostgreSQL, Trino, Drill, DuckDB, and Accio.
+- [Cards](benchmarks/cards/README.md) joins PostgreSQL tables, EDN Lines
+  exports, and native dimensions through key and spelling bridges, and
+  checks every answer against a PostgreSQL oracle.
 
 Licensed under [EPL-2.0](LICENSE).

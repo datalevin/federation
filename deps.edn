@@ -103,6 +103,15 @@
            :job-progress {:extra-paths ["benchmarks/job/src"]
                           :jvm-opts ["-Dclojure.compiler.direct-linking=true"]
                           :main-opts ["-m" "datalevin.federation.job-progress"]}
+           :cards {:extra-paths ["benchmarks/common/src" "benchmarks/cards/src"]
+                   :jvm-opts ["-Xms1g" "-Xmx16g"
+                              "--add-opens=java.base/java.lang=ALL-UNNAMED"
+                              "--add-opens=java.base/java.nio=ALL-UNNAMED"
+                              "--add-opens=java.base/java.util=ALL-UNNAMED"
+                              "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
+                              "--enable-native-access=ALL-UNNAMED"
+                              "-Dclojure.compiler.direct-linking=true"]
+                   :main-opts ["-m" "datalevin.federation.cards.main"]}
            :postgres-job-suite {:main-opts ["-m" "datalevin.federation.postgres-job-suite"]}
            :postgres-job-split {:main-opts ["-m" "datalevin.federation.postgres-job-split"]}
            :postgres-job-native {:main-opts ["-m" "datalevin.federation.postgres-job-native"]}

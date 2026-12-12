@@ -567,3 +567,67 @@
                                  :num/id
                                  {:num/x "x"})
                          *profile*))))))
+
+(deftest numeric-equivalence-delegates-by-value-not-representation
+  ;; Predicate and pattern-constant equality follows Clojure numeric
+  ;; equivalence: decimal scale and integral representation do not
+  ;; matter. Bound variables keep strict query-key equality.
+  (sql! "ALTER TABLE orders ADD COLUMN amount4 DECIMAL(18,4)"
+        "UPDATE orders SET amount4 = amount")
+  (let [accepted (accept ["main" "orders"]
+                         :sales/orders
+                         :order/id
+                         {:order/team "team" :order/title "title"
+                          :order/amount "amount"
+                          :order/amount4 "amount4"})
+        p        (duckdb/source accepted *profile*)
+        ;; The same engine without delegation answers through fact access.
+        core     (dissoc transport/engine :relational)
+        p0       (sql/source core accepted *profile*)
+        same     (fn [q delegate? & args]
+                   (is (= (set (apply d/q q p0 args))
+                          (set (apply d/q q p args)))
+                       (pr-str q))
+                   (is (= delegate? (apply delegated? q p args))
+                       (pr-str q)))]
+    (same '[:find ?amount (count ?e) :in $p
+            :where [$p ?e :order/amount ?amount] [(= ?amount 12.5M)]]
+          true)
+    (same '[:find ?amount (count ?e) :in $p
+            :where [$p ?e :order/amount ?amount] [(not= ?amount 12.5M)]]
+          true)
+    (same '[:find ?team (count ?e) :in $p
+            :where [$p ?e :order/team ?team] [(= ?team 7N)]]
+          true)
+    (same '[:find ?team (count ?e) :in $p
+            :where [$p ?e :order/team ?team] [(in ?team [7N])]]
+          true)
+    (same '[:find ?team (count ?e) :in $p
+            :where [$p ?e :order/team ?team] [(not-in ?team [7N])]]
+          true)
+    (same '[:find (count ?e) :in $p
+            :where [$p ?e :order/amount 12.5M]]
+          true)
+    (same '[:find (count ?e) :in $p :where [$p ?e :order/team 7N]]
+          true)
+    (same '[:find (count ?e) :in $p
+            :where [$p ?e :order/amount ?a] [$p ?e :order/amount4 ?b]
+            [(= ?a ?b)]]
+          true)
+    (testing "bound variables keep strict query-key equality"
+      (same '[:find (count ?e) :in $p ?amount
+              :where [$p ?e :order/amount ?amount]]
+            true 12.5M)
+      (same '[:find (count ?e) :in $p ?amount
+              :where [$p ?e :order/amount ?amount]]
+            true 12.50M))
+    (testing "shared variables and cross-category constants stay strict"
+      (same '[:find (count ?e) :in $p
+              :where [$p ?e :order/amount ?x] [$p ?e :order/amount4 ?x]]
+            false)
+      (same '[:find (count ?e) :in $p
+              :where [$p ?e :order/amount ?amount] [(= ?amount 12)]]
+            false)
+      (same '[:find (count ?e) :in $p
+              :where [$p ?e :order/team ?team] [(= ?team 7.0M)]]
+            false))))

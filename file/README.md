@@ -99,7 +99,13 @@ no numeric or string coercion.
 
 `[:field key]` reads a string or keyword key. `[:path [key ...]]` traverses nested
 maps: a missing or null parent contributes no fact, while a non-map parent is an
-error. `:shape :elements` maps a collection to many values; duplicates and null
+error. `[:record-ordinal]` is the record's position, for exports that have no id
+field: data records count from `1`, as in [identity](#identity-and-refreshes),
+or from `0` with `[:record-ordinal 0]`. A CSV header is not a record. Map it
+with `:shape :value`, `:type :long`, `:cardinality :one`, and conversion
+`{:version 1}`; every format accepts it. A position identifies a record only
+within one capture: if a later export inserts or reorders lines, positions
+shift, and the adapter cannot detect that. `:shape :elements` maps a collection to many values; duplicates and null
 elements contribute no additional facts. Reference attributes declare the target
 entity's domain and key types; the [release-triage example](../examples/README.md)
 shows references shared with GitHub.

@@ -196,6 +196,21 @@
            (catch Exception _ true)
            (catch AssertionError _ true)))))
 
+(defn- constant-lookup-safe?
+  "Whether strict query-key index equality coincides with the equivalence
+  pattern constants use, for the key types of a lookup column. A constant
+  identity lookup returns at most one strict row, so unsafe key types
+  (decimal scale, signed zeros) keep the scan, which finds every
+  equivalent row. Bound and dependent lookups are strict in core as
+  well, so they need no restriction."
+  [type]
+  (let [types (case (:kind type)
+                :custom (get-in type [:parameters :key-types])
+                :tuple (:elements type)
+                [type])]
+    (and (seq types)
+         (every? snapshot/indexable-types types))))
+
 (defn- lookup
   "A key lookup through the term, when a constant, planning binding, or
   dependent input supplies its value."
@@ -207,6 +222,8 @@
         known   (if (= :const tag) x (get (:bindings request) x))
         input   (assoc column :variable x)]
     (cond (and known?
+               (or (not= :const tag)
+                   (constant-lookup-safe? (:type column)))
                (value/matches-type? (:type column) known))
           {:kind kind :key-value known :requires []}
           (and (= :var tag)
@@ -241,8 +258,9 @@
                                :terms terms
                                :id (keyword (str "dataset-"
                                                  (name (:kind path))
-                                                 (when (= :index-lookup
-                                                          (:kind path))
+                                                 (when (#{:index-lookup
+                                                          :value-lookup}
+                                                         (:kind path))
                                                    (str "-" id)))
                                             suffix)}))))
           (concat [[{:kind :attribute-enumeration :requires []} anchor]

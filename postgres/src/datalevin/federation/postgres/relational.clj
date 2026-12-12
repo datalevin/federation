@@ -108,6 +108,19 @@
     vars
     calculations))
 
+(def ^:private temporal-types
+  #{"date" "timestamp" "time" "timetz" "timestamptz" "interval"})
+
+(defn- compatible-storage-types?
+  "Whether SQL comparison of two storage types matches core comparison.
+  Calendar types share the :data logical type but decode to distinct Java
+  representations, so they are compatible only within the same type."
+  [type other]
+  (if (or (temporal-types type)
+          (temporal-types other))
+    (= type other)
+    (= (pm/types type) (pm/types other))))
+
 (defn- equivalent
   [a b strict?]
   (require! (and (= (:type a) (:type b))
@@ -118,9 +131,7 @@
               ;; PostgreSQL coerces other calendar types to timestamp in
               ;; SQL. Datalevin equality keeps their Java representations
               ;; distinct.
-              (require! (if (or (= "timestamp" type) (= "timestamp" other))
-                          (= type other)
-                          (= (pm/types type) (pm/types other))))
+              (require! (compatible-storage-types? type other))
               (cond-> [(str x " = " y)]
                 (and strict?
                      (= type "numeric"))
@@ -253,6 +264,10 @@
                   [(if (= operator :not=) (str "NOT (" sql ")") sql) []])
                 (do (require! (and (= (:type expr) (:type other))
                                    (= 1 (count (:sql expr)))
+                                   (= 1 (count (:sql other)))
+                                   (compatible-storage-types?
+                                     (first (:types expr))
+                                     (first (:types other)))
                                    (every? #{"int2" "int4" "int8" "numeric"
                                              "timestamptz" "date"}
                                            (concat (:types expr)

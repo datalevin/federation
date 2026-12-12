@@ -117,24 +117,70 @@
   (require! (same-domain? a b))
   (conjunction (map #(str %1 " = " %2) (:sql a) (:sql b))))
 
+(defn- equiv-equal-sql
+  "Predicate equality of two expressions. Query-key equality (equal-sql)
+  stays strict for joins; predicate equivalence compares numeric value,
+  so decimals of different scales delegate here. Cross-category numeric
+  pairs decline: SQL would compare them numerically where equivalence
+  does not."
+  [a b]
+  (if (same-domain? a b)
+    (equal-sql a b)
+    (do (require! (and (= :scalar (:shape a))
+                       (= :scalar (:shape b))
+                       (= [:bigdec] (:types a))
+                       (= [:bigdec] (:types b))))
+        (str (first (:sql a)) " = " (first (:sql b))))))
+
+(defn- integral-param
+  "Bindable long for an integral constant, or nil when the constant is
+  not integral or is out of long range."
+  [x]
+  (cond (int? x) (long x)
+        (instance? clojure.lang.BigInt x)
+        (try (.longValueExact (.toBigInteger ^clojure.lang.BigInt x))
+             (catch ArithmeticException _ nil))
+        (instance? java.math.BigInteger x)
+        (try (.longValueExact ^java.math.BigInteger x)
+             (catch ArithmeticException _ nil))))
+
 (defn- literal-sql
   "Equality of an expression with a known value. Floating values are
-  declined: Datalevin tells -0.0 from 0.0 where SQL equality does not."
-  [{:keys [shape type types sql scales]} x]
+  declined: Datalevin tells -0.0 from 0.0 where SQL equality does not.
+  :strict is query-key equality for bound variables: a decimal at a
+  different scale never matches. :equiv is predicate and pattern-constant
+  equivalence, which follows Clojure numeric equality across scale and
+  integral representation. Unconvertible values decline the plan."
+  [mode {:keys [shape type types sql scales]} x]
   (let [xs (case shape
              :ref (do (require! (and (ref/entity-ref? x)
                                      (value/matches-type? type x)))
                       (ref/key-tuple x))
-             :scalar (do (require! (value/matches-type? type x)) [x]))]
+             :scalar [x])]
     (require! (= (count xs) (count sql)))
     (let [parts (map (fn [field t s x]
                        (cond
-                         ;; A column holds values of its own scale only.
-                         (= :bigdec t) (if (= s (.scale ^BigDecimal x))
-                                         [(str field " = ?") [x]]
-                                         ["FALSE" []])
-                         (#{:long :string :boolean :uuid} t) [(str field " = ?")
-                                                              [x]]
+                         ;; A column holds values of its own scale only,
+                         ;; so under query-key equality only a scale
+                         ;; match can succeed. Equivalence compares
+                         ;; numeric value regardless of scale.
+                         (= :bigdec t)
+                         (if (instance? BigDecimal x)
+                           (if (and (= :strict mode)
+                                    (not= s (.scale ^BigDecimal x)))
+                             ["FALSE" []]
+                             [(str field " = ?") [x]])
+                           (unsupported!))
+                         (= :long t)
+                         (if (= :strict mode)
+                           (do (require! (int? x))
+                               [(str field " = ?") [(long x)]])
+                           (let [v (integral-param x)]
+                             (require! (some? v))
+                             [(str field " = ?") [v]]))
+                         (#{:string :boolean :uuid} t)
+                         (do (require! (value/matches-type? t x))
+                             [(str field " = ?") [x]])
                          :else (unsupported!)))
                      sql
                      types
@@ -192,8 +238,8 @@
       (let [other (variables (second b))]
         (require! other)
         (case op
-          := [(equal-sql expr other) []]
-          :not= [(str "NOT (" (equal-sql expr other) ")") []]
+          := [(equiv-equal-sql expr other) []]
+          :not= [(str "NOT (" (equiv-equal-sql expr other) ")") []]
           (do (require! (and (comparisons op)
                              (= [:long] (:types expr))
                              (= [:long] (:types other))))
@@ -203,13 +249,7 @@
       (let [x (second b)]
         (require! (= :const (first b)))
         (case op
-          (:= :not=) (let [[sql params]
-                           (if (and (= :scalar (:shape expr))
-                                    (not (value/matches-type? (:type expr) x)))
-                             ;; Equivalence across value types never holds.
-                             (do (require! (not (ref/entity-ref? x)))
-                                 ["FALSE" []])
-                             (literal-sql expr x))]
+          (:= :not=) (let [[sql params] (literal-sql :equiv expr x)]
                        [(if (= op :not=) (str "NOT (" sql ")") sql) params])
           (:< :<= :> :>=) (do (when (and (#{:> :>=} op)
                                          (int? x)
@@ -222,7 +262,13 @@
                            (#{:long :string} t)
                            (or (sequential? x) (set? x))
                            (<= (count x) 1024)))
-            (let [xs (vec (distinct (filter #(value/matches-type? t %) x)))]
+            (let [convert (fn [v]
+                            (cond (nil? v) nil
+                                  (= :long t) (let [p (integral-param v)]
+                                               (require! (some? p))
+                                               p)
+                                  :else (do (require! (string? v)) v)))
+                  xs      (vec (distinct (keep convert x)))]
               [(if (empty? xs)
                  (if (= op :in) "FALSE" "TRUE")
                  (str (first (:sql expr))
@@ -345,7 +391,7 @@
                   (fn [state [term expr]]
                     (case (first term)
                       :ignore state
-                      :const (let [[sql params] (literal-sql expr
+                      :const (let [[sql params] (literal-sql :equiv expr
                                                              (second term))]
                                (-> state
                                    (update :conditions conj sql)
@@ -360,7 +406,7 @@
                                           (assoc-in state [:variables v] expr))]
                              (if (contains? (:bindings request) v)
                                (let [[sql params] (literal-sql
-                                                    expr
+                                                    :strict expr
                                                     (get-in request
                                                             [:bindings v]))]
                                  (-> state
