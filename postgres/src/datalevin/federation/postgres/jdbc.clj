@@ -7,7 +7,8 @@
    [jsonista.core :as json])
   (:import
    [java.lang AutoCloseable]
-   [java.sql Connection DriverManager PreparedStatement ResultSet SQLException]
+   [java.sql Connection DriverManager PreparedStatement ResultSet SQLException
+    Types]
    [java.util IdentityHashMap Properties]
    [java.util.concurrent ArrayBlockingQueue Callable Executor ExecutorService
     Future Semaphore ThreadFactory ThreadPoolExecutor TimeUnit TimeoutException]
@@ -337,13 +338,22 @@
                     (int (inc (quot (+ 999 (statement-timeout-ms context))
                                     1000)))))
 
+(defn untyped
+  "A parameter sent as text of unspecified type. A `?::type` cast then types
+  it once, as a typed parameter would be; a varchar parameter would instead
+  be cast on every row. It stays a plain value, so plans may hold it."
+  [text]
+  [::untyped text])
+
 (defn statement
   ^PreparedStatement [{:keys [connection] :as context} sql params]
   (let [stmt (.prepareStatement ^Connection connection sql)]
     (try
       (query-timeout! context stmt)
       (doseq [[i x] (map-indexed vector params)]
-        (.setObject stmt (inc (int i)) x))
+        (if (and (vector? x) (= ::untyped (first x)))
+          (.setObject stmt (inc (int i)) (second x) Types/OTHER)
+          (.setObject stmt (inc (int i)) x)))
       stmt
       (catch Throwable e (close! stmt) (throw e)))))
 

@@ -1024,7 +1024,7 @@
                                 instant
                                 java.time.temporal.ChronoUnit/MICROS))]]
     (doseq [[operator sql] [[:> ">"] [:>= ">"] [:< "<="] [:<= "<="]]]
-      (is (= [(str "x " sql " ?::timestamptz") [floor]]
+      (is (= [(str "x " sql " ?::timestamptz") [(jdbc/untyped floor)]]
              (plan/comparison-filter "timestamptz" "x" operator instant))))
     (is (= ["FALSE" []] (plan/comparison-filter "timestamptz" "x" := instant)))
     (is (= ["TRUE" []]

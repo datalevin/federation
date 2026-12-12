@@ -7,6 +7,7 @@
    [datalevin.federation.mapping :as mapping]
    [datalevin.federation.postgres :as pg]
    [datalevin.federation.postgres.jdbc :as jdbc]
+   [datalevin.federation.postgres.plan :as plan]
    [datalevin.federation.postgres.statistics :as statistics]
    [datalevin.federation.postgres-test :as unit]
    [datalevin.federation.numeric-aggregates :as numeric]
@@ -6164,3 +6165,207 @@
         (is (= 1 (count (:cursors explained)))))
       (is (zero? (:live-sessions (pg/statistics provider))))
       (finally (d/close conn) (u/delete-files path)))))
+
+(defn- query-map
+  "The map form of a vector query."
+  [q]
+  (into {}
+        (map (fn [[[k] v]] [k (vec v)]))
+        (partition 2 (partition-by keyword? q))))
+
+(deftest disjoint-rule-bodies-run-as-one-fragment-each
+  ;; A transaction with a zip is placed by its zip, one without by city and
+  ;; state. The bodies are disjoint on ?t, so the rule's counts are the sums
+  ;; of the per-body fragments' counts, on one session.
+  (sql! (str "CREATE TABLE "
+             (table "txn")
+             " (id bigint PRIMARY KEY, ts timestamp, city text, state text,"
+             " zip text)"))
+  (sql! (str "INSERT INTO "
+             (table "txn")
+             " SELECT i, timestamp '2024-01-01' + (i % 40) * interval '1 day',"
+             " 'city' || (i % 20), 'S' || (i % 4),"
+             " CASE WHEN i % 5 = 0 THEN NULL ELSE lpad((i % 20)::text, 5, '0')"
+             " END FROM generate_series(1,400) i"))
+  (let [path     (u/tmp-dir (str "federation-postgres-bodies-" (random-uuid)))
+        conn     (d/get-conn path
+                             {:spelling/city {:db/valueType :db.type/string}
+                              :spelling/state {:db/valueType :db.type/string}
+                              :spelling/zip {:db/valueType :db.type/string}
+                              :spelling/place {:db/valueType :db.type/string}}
+                             {:background-sampling? false})
+        provider (pg/source (accept-relation "txn"
+                                             {:txn/time "ts"
+                                              :txn/city "city"
+                                              :txn/state "state"
+                                              :txn/zip "zip"})
+                            *profile*)
+        rules    '[[(txn-place ?t ?p)
+                    [$txn ?t :txn/city ?c] [$txn ?t :txn/state ?st]
+                    [$txn ?t :txn/zip ?z] [?s :spelling/city ?c]
+                    [?s :spelling/state ?st] [?s :spelling/zip ?z]
+                    [?s :spelling/place ?p]]
+                   [(txn-place ?t ?p)
+                    [$txn ?t :txn/city ?c] [$txn ?t :txn/state ?st]
+                    (not [$txn ?t :txn/zip _]) [?s :spelling/city ?c]
+                    [?s :spelling/state ?st] (not [?s :spelling/zip _])
+                    [?s :spelling/place ?p]]]
+        ;; The second body overlaps the first, so it proves no disjointness.
+        overlap  '[[(txn-place ?t ?p)
+                    [$txn ?t :txn/city ?c] [$txn ?t :txn/zip ?z]
+                    [?s :spelling/city ?c] [?s :spelling/zip ?z]
+                    [?s :spelling/place ?p]]
+                   [(txn-place ?t ?p)
+                    [$txn ?t :txn/city ?c] [?s :spelling/city ?c]
+                    [?s :spelling/place ?p]]]
+        counts   '[:find ?p (count ?t)
+                   :in $ $txn % ?lo ?hi
+                   :where [$txn ?t :txn/time ?ts] [(>= ?ts ?lo)] [(< ?ts ?hi)]
+                   (txn-place ?t ?p)]
+        plain    '[:find ?p ?t
+                   :in $ $txn % ?lo ?hi
+                   :where [$txn ?t :txn/time ?ts] [(>= ?ts ?lo)] [(< ?ts ?hi)]
+                   (txn-place ?t ?p)]
+        lo       (LocalDateTime/parse "2024-01-01T00:00")
+        hi       (LocalDateTime/parse "2024-01-31T00:00")
+        window   (filter #(< (mod % 40) 30) (range 1 401))
+        ;; Spelling c covers city c and state c % 4; even ones carry a zip.
+        placed   (set (for [i     window
+                            :let  [c (mod i 20)]
+                            :when (if (zero? (mod i 5)) (odd? c) (even? c))]
+                        [(str "place" (mod c 3)) i]))
+        tally    #(into {} (map (fn [[p n]] [p n]))
+                        (frequencies (map first %)))]
+    (try
+      (d/transact! conn
+                   (vec (for [i (range 20)]
+                          (cond-> {:spelling/city (str "city" i)
+                                   :spelling/state (str "S" (mod i 4))
+                                   :spelling/place (str "place" (mod i 3))}
+                            (even? i) (assoc :spelling/zip
+                                             (format "%05d" i))))))
+      (is (seq placed))
+      (let [args [(d/db conn) provider rules lo hi]]
+        (is (= (tally placed) (into {} (apply d/q counts args))))
+        ;; ?t is an entity reference; each placed row appears once.
+        (is (= (tally placed) (tally (apply d/q plain args))))
+        (doseq [q [counts plain]]
+          (let [explained (apply d/explain {:run? true} q args)]
+            (is (= 2 (count (filter #(= :relational-fragment-v1 (:policy %))
+                                    (:regions explained)))))
+            (is (= 2 (count (:cursors explained))))
+            (is (every? #(= "relational-fragment" (:alternative-id %))
+                        (:cursors explained)))))
+        ;; Only the merged result counts against :result-rows, not the
+        ;; branch results that feed it.
+        (doseq [[q n] [[counts 3] [plain (count placed)]]]
+          (is (= n (count (apply d/q
+                                 (assoc (query-map q)
+                                        :query-source
+                                        {:limits {:result-rows n}})
+                                 args))))))
+      (is (= (tally (set (for [i window]
+                           [(str "place" (mod (mod i 20) 3)) i])))
+             (into {} (d/q counts (d/db conn) provider overlap lo hi))))
+      (is (zero? (:live-sessions (pg/statistics provider))))
+      (finally (d/close conn) (u/delete-files path)))))
+
+(deftest fragment-rows-stream-when-they-name-their-native-group
+  ;; Each spelling is one native group, keyed by city and state. A row's ?t
+  ;; fixes both through cardinality-one columns, so [?t ?p] rows are distinct
+  ;; across statements and stream; [?n ?p] rows cannot show their group.
+  (sql! (str "CREATE TABLE "
+             (table "txn")
+             " (id bigint PRIMARY KEY, n bigint, city text, state text)"))
+  (sql! (str "INSERT INTO "
+             (table "txn")
+             " SELECT i, i, 'city' || (i % 20), 'S' || (i % 4)"
+             " FROM generate_series(1,20000) i"))
+  (let [path     (u/tmp-dir (str "federation-postgres-stream-" (random-uuid)))
+        conn     (d/get-conn path
+                             {:spelling/city {:db/valueType :db.type/string}
+                              :spelling/state {:db/valueType :db.type/string}
+                              :spelling/place {:db/valueType :db.type/string}}
+                             {:background-sampling? false})
+        provider (pg/source (accept-relation "txn"
+                                             {:txn/n "n"
+                                              :txn/city "city"
+                                              :txn/state "state"})
+                            (assoc *profile* :fetch-size 4096))
+        small    {:limits {:result-rows 1000}}
+        query    {:find         '[?t ?p]
+                  :in           '[$ $txn]
+                  :query-source small
+                  :where        '[[$txn ?t :txn/city ?c]
+                                  [$txn ?t :txn/state ?st]
+                                  [?s :spelling/city ?c]
+                                  [?s :spelling/state ?st]
+                                  [?s :spelling/place ?p]]}
+        counted  (assoc query :find '[?p (count ?t)])
+        numbered (assoc query :find '[?n ?p]
+                        :where (conj (:where query) '[$txn ?t :txn/n ?n]))
+        count+   (fn [n _] (inc n))]
+    (try
+      (d/transact! conn
+                   (vec (for [i (range 20)]
+                          {:spelling/city (str "city" i)
+                           :spelling/state (str "S" (mod i 4))
+                           :spelling/place (str "place" (mod i 3))})))
+      (let [db (d/db conn)]
+        (is (fragment-plan? (d/explain {:run? false} query db provider)))
+        (is (thrown? Exception (d/q query db provider)))
+        (is (= 20000 (reduce count+ 0 (d/q-reducible query db provider))))
+        (is (= {"place0" 7000 "place1" 7000 "place2" 6000}
+               (into {} (d/q counted db provider))
+               (into {} (d/q-reducible counted db provider))))
+        ;; A reduced value stops fetching and closes the cursor.
+        (is (= :stop
+               (reduce (fn [n _] (if (= 99 n) (reduced :stop) (inc n)))
+                       0
+                       (d/q-reducible query db provider))))
+        (is (= "rf failed"
+               (try (reduce (fn [_ _] (throw (ex-info "rf failed" {})))
+                            0
+                            (d/q-reducible query db provider))
+                    (catch Exception e (ex-message e)))))
+        ;; Without ?t a row cannot show its group, so the result is retained.
+        (is (thrown? Exception
+                     (reduce count+ 0 (d/q-reducible numbered db provider)))))
+      (is (zero? (:live-sessions (pg/statistics provider))))
+      (finally (d/close conn) (u/delete-files path)))))
+
+(deftest temporal-cutoffs-are-typed-once-not-cast-per-row
+  ;; A cutoff bound as varchar reaches the filter as a cast PostgreSQL runs
+  ;; on every row. Bound untyped, the cast types the parameter once.
+  (sql! (str "CREATE TABLE "
+             (table "stamps")
+             " (id bigint PRIMARY KEY, ts timestamp, d date,"
+             " at timestamptz)"))
+  (sql! (str "INSERT INTO "
+             (table "stamps")
+             " SELECT i, timestamp '2024-01-01' + i * interval '1 hour',"
+             " date '2024-01-01' + i,"
+             " timestamptz '2024-01-01 00:00:00+00' + i * interval '1 hour'"
+             " FROM generate_series(1,100) i"))
+  (let [context {:connection *db* :profile {:statement-timeout-ms 60000}}
+        run     (fn [sql params]
+                  (with-open [stmt (jdbc/statement context sql params)
+                              rs   (.executeQuery stmt)]
+                    (loop [out []]
+                      (if (.next rs)
+                        (recur (conj out (.getString rs 1)))
+                        out))))]
+    (doseq [[column type x expected]
+            [["ts" "timestamp" (LocalDateTime/parse "2024-01-02T12:00") 65]
+             ["d" "date" (java.time.LocalDate/parse "2024-02-01") 70]
+             ["at" "timestamptz" (Instant/parse "2024-01-02T12:00:00Z") 65]]]
+      (let [[filter params] (plan/comparison-filter type column :>= x)
+            from            (str " FROM " (table "stamps") " WHERE " filter)
+            plan            (apply str (run (str "EXPLAIN SELECT 1" from)
+                                            params))]
+        (is (= [(str expected)] (run (str "SELECT count(*)" from) params)))
+        (is (not (.contains plan "cstring")))
+        ;; The varchar binding this replaces casts on every row.
+        (is (.contains (apply str (run (str "EXPLAIN SELECT 1" from)
+                                       (map second params)))
+                       "cstring"))))))

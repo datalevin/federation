@@ -353,7 +353,8 @@
           (and (= type "date")
                (instance? LocalDate x)
                (<= 1 (.getYear ^LocalDate x) 9999))
-          [(str column " " (operators operator) " ?::date") [(str x)]]
+          [(str column " " (operators operator) " ?::date")
+           [(jdbc/untyped (str x))]]
           (or (and (= type "timestamp")
                    (instance? LocalDateTime x)
                    (<= 1 (.getYear ^LocalDateTime x) 9999))
@@ -376,14 +377,14 @@
                        (= operator :not=))
                   ["TRUE" []]
                   :else [(str column " " (operators op) " ?::" type)
-                         [(str floor)]]))
+                         [(jdbc/untyped (str floor))]]))
           (and (= type "timetz")
                (= operator :=)
                (instance? OffsetTime x)
                (<= (Math/abs (.getTotalSeconds (.getOffset ^OffsetTime x)))
                    57599))
           (if (zero? (mod (.getNano ^OffsetTime x) 1000))
-            [(str column " = ?::timetz") [(str x)]]
+            [(str column " = ?::timetz") [(jdbc/untyped (str x))]]
             ["FALSE" []])
           (and (= type "timestamptz")
                (instance? Instant x)
@@ -405,7 +406,7 @@
                        (= operator :not=))
                   ["TRUE" []]
                   :else [(str column " " (operators op) " ?::timestamptz")
-                         [(str floor)]])))))
+                         [(jdbc/untyped (str floor))]])))))
 
 (defn- equality-filter
   [accepted columns x]
