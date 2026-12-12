@@ -1,0 +1,44 @@
+;; Cards rules (spec section 3.5). $txn = bank.transactions,
+;; $cards = bank.cards, $crm = the CRM export, $ = native dimensions.
+[[(txn-place ?t ?p)
+  [$txn ?t :txn/merchant-city ?city] [$txn ?t :txn/merchant-state ?st]
+  [$txn ?t :txn/zip ?z]
+  [?s :spelling/city ?city] [?s :spelling/state ?st] [?s :spelling/zip ?z]
+  [?s :spelling/source :processor] [?s :spelling/place ?p]]
+ [(txn-place ?t ?p)
+  [$txn ?t :txn/merchant-city ?city] [$txn ?t :txn/merchant-state ?st]
+  (not [$txn ?t :txn/zip _])
+  [?s :spelling/city ?city] [?s :spelling/state ?st]
+  (not [?s :spelling/zip _])
+  [?s :spelling/source :processor] [?s :spelling/place ?p]]
+ [(customer-home ?c ?p)
+  [$crm ?c :crm/zipcode ?z] [?s :spelling/zip ?z]
+  [?s :spelling/source :crm] [?s :spelling/place ?p]]
+ [(card-owner ?k ?c)
+  [$cards ?k :card/user ?raw]
+  [?u :code/raw ?raw] [?u :code/system :registry-user] [?u :code/long ?pos]
+  [$crm ?c :crm/position ?pos]]
+ [(txn-customer ?t ?c)
+  [$txn ?t :txn/user ?pos] [$crm ?c :crm/position ?pos]]
+ [(txn-card ?t ?k)
+  [$txn ?t :txn/user ?pos] [$txn ?t :txn/card-index ?i]
+  [?u :code/long ?pos] [?u :code/system :registry-user] [?u :code/raw ?raw]
+  [$cards ?k :card/user ?raw] [$cards ?k :card/index ?i]]
+ [(txn-mcc ?t ?m)
+  [$txn ?t :txn/mcc ?code] [?m :mcc/code ?code]]
+ ;; Not placed: the spelling has no place, or there is no state. The same as
+ ;; (not (txn-place ?t _)), since a window's spellings are its distinct
+ ;; (city, state, zip); the bodies are disjoint.
+ [(txn-unplaced ?t)
+  [$txn ?t :txn/merchant-city ?city] [$txn ?t :txn/merchant-state ?st]
+  [$txn ?t :txn/zip ?z]
+  [?s :spelling/city ?city] [?s :spelling/state ?st] [?s :spelling/zip ?z]
+  [?s :spelling/source :processor] (not [?s :spelling/place _])]
+ [(txn-unplaced ?t)
+  [$txn ?t :txn/merchant-city ?city] [$txn ?t :txn/merchant-state ?st]
+  (not [$txn ?t :txn/zip _])
+  [?s :spelling/city ?city] [?s :spelling/state ?st]
+  (not [?s :spelling/zip _])
+  [?s :spelling/source :processor] (not [?s :spelling/place _])]
+ [(txn-unplaced ?t)
+  [$txn ?t :txn/merchant-city _] (not [$txn ?t :txn/merchant-state _])]]

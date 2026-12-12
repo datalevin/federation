@@ -1,0 +1,189 @@
+;; Cards tasks (spec section 3.6). Inputs are bound by name: source symbols
+;; to sources, % to rules.edn, ?lo ?hi to the window bounds, ?id to the
+;; window's point transaction, ?a ?b to [id, id + 1000), ?u to the point
+;; transaction's user. :sql names the reference query in ../sql.
+[;; Preparation
+ {:id :p1a :kind :prep :sql "p1a"
+  :question "processor spellings with zip, with counts"
+  :query {:find [?city ?st ?z (count ?t)]
+          :in [$txn ?lo ?hi]
+          :where [[$txn ?t :txn/time ?ts] [(>= ?ts ?lo)] [(< ?ts ?hi)]
+                  [$txn ?t :txn/merchant-city ?city]
+                  [$txn ?t :txn/merchant-state ?st]
+                  [$txn ?t :txn/zip ?z]]}}
+ {:id :p1b :kind :prep :sql "p1b"
+  :question "processor spellings without zip, with counts"
+  :query {:find [?city ?st (count ?t)]
+          :in [$txn ?lo ?hi]
+          :where [[$txn ?t :txn/time ?ts] [(>= ?ts ?lo)] [(< ?ts ?hi)]
+                  [$txn ?t :txn/merchant-city ?city]
+                  [$txn ?t :txn/merchant-state ?st]
+                  (not [$txn ?t :txn/zip _])]}}
+ {:id :p1c :kind :prep :sql "p1c"
+  :question "processor spellings without state, with counts"
+  :query {:find [?city (count ?t)]
+          :in [$txn ?lo ?hi]
+          :where [[$txn ?t :txn/time ?ts] [(>= ?ts ?lo)] [(< ?ts ?hi)]
+                  [$txn ?t :txn/merchant-city ?city]
+                  (not [$txn ?t :txn/merchant-state _])]}}
+ {:id :p1d :kind :prep :sql "p1d"
+  :question "CRM spellings"
+  :query {:find [?city ?st ?z]
+          :in [$crm]
+          :where [[$crm ?c :crm/city ?city] [$crm ?c :crm/state ?st]
+                  [$crm ?c :crm/zipcode ?z]]}}
+ {:id :p2a :kind :prep :sql "p2a"
+  :question "merchant to MCC pairs in the window"
+  :query {:find [?n ?m]
+          :in [$txn ?lo ?hi]
+          :where [[$txn ?t :txn/time ?ts] [(>= ?ts ?lo)] [(< ?ts ?hi)]
+                  [$txn ?t :txn/merchant-name ?n] [$txn ?t :txn/mcc ?m]]}}
+ {:id :p2b :kind :prep :sql "p2b"
+  :question "the MCC list"
+  :query {:find [?code ?desc ?irs]
+          :in [$mcc]
+          :where [[$mcc ?r :mcc/mcc ?code] [$mcc ?r :mcc/description ?desc]
+                  [$mcc ?r :mcc/irs-reportable ?irs]]}}
+ {:id :p3 :kind :prep :sql "p3"
+  :question "registry user codes"
+  :query {:find [?raw]
+          :in [$cards]
+          :where [[$cards ?k :card/user ?raw]]}}
+
+ ;; Interactive
+ {:id :c1a :sql "c1a"
+  :question "the point transaction's customer"
+  :query {:find [?u]
+          :in [$ $txn $crm % ?id]
+          :where [[$txn ?t :txn/id ?id] (txn-customer ?t ?c)
+                  [$crm ?c :crm/position ?u]]}}
+ {:id :c1b :sql "c1b"
+  :question "that customer's home place"
+  :query {:find [?home]
+          :in [$ $crm % ?u]
+          :where [[$crm ?c :crm/position ?u] (customer-home ?c ?h)
+                  [?h :place/key ?home]]}}
+ {:id :c1c :sql "c1c"
+  :question "the point transaction's place"
+  :query {:find [?k]
+          :in [$ $txn % ?id]
+          :where [[$txn ?t :txn/id ?id] (txn-place ?t ?p) [?p :place/key ?k]]}}
+ {:id :c2 :sql "c2"
+  :question "places of 1,000 consecutive transactions from the point"
+  :query {:find [?i ?k]
+          :in [$ $txn % ?a ?b ?lo ?hi]
+          :where [[$txn ?t :txn/id ?i] [(<= ?a ?i)] [(< ?i ?b)]
+                  [$txn ?t :txn/time ?ts] [(>= ?ts ?lo)] [(< ?ts ?hi)]
+                  (txn-place ?t ?p) [?p :place/key ?k]]}}
+ {:id :c3 :sql "c3"
+  :question "registry users without a CRM record"
+  :query {:find [?raw]
+          :in [$ $cards $crm]
+          :where [[$cards ?k :card/user ?raw]
+                  (not [?u :code/raw ?raw] [?u :code/system :registry-user]
+                       [?u :code/long ?pos] [$crm ?c :crm/position ?pos])]}}
+ {:id :c4 :sql "c4"
+  :question "transactions per MCC (single-source control)"
+  :query {:find [?m (count ?t)]
+          :in [$txn ?lo ?hi]
+          :where [[$txn ?t :txn/time ?ts] [(>= ?ts ?lo)] [(< ?ts ?hi)]
+                  [$txn ?t :txn/mcc ?m]]}}
+ {:id :c5 :sql "c5"
+  :question "transactions per place"
+  :query {:find [?k (count ?t)]
+          :in [$ $txn % ?lo ?hi]
+          :where [[$txn ?t :txn/time ?ts] [(>= ?ts ?lo)] [(< ?ts ?hi)]
+                  (txn-place ?t ?p) [?p :place/key ?k]]}}
+ ;; :with [?t] keeps equal amounts of one customer apart; the spec's query
+ ;; omits it.
+ {:id :c6 :sql "c6" :post :top-20-spend-ratio
+  :question "the 20 customers with the highest spend relative to income"
+  :query {:find [?pos (sum ?amt) ?inc]
+          :with [?t]
+          :in [$txn $crm ?lo ?hi]
+          :where [[$txn ?t :txn/time ?ts] [(>= ?ts ?lo)] [(< ?ts ?hi)]
+                  [$txn ?t :txn/amount ?amt] [$txn ?t :txn/user ?pos]
+                  [$crm ?c :crm/position ?pos]
+                  [$crm ?c :crm/yearly-income ?inc]]}}
+ {:id :c7 :sql "c7"
+  :question "transactions abroad per customer home state"
+  :query {:find [?home-st (count ?t)]
+          :in [$ $txn $crm % ?lo ?hi]
+          :where [[$txn ?t :txn/time ?ts] [(>= ?ts ?lo)] [(< ?ts ?hi)]
+                  (txn-place ?t ?p) [?p :place/country ?cty]
+                  [(not= ?cty "United States")]
+                  (txn-customer ?t ?c) [$crm ?c :crm/state ?home-st]]}}
+ {:id :c8 :sql "c8"
+  :question "transaction errors per card brand"
+  :query {:find [?brand ?err (count ?t)]
+          :in [$ $txn $err $cards % ?lo ?hi]
+          :where [[$txn ?t :txn/time ?ts] [(>= ?ts ?lo)] [(< ?ts ?hi)]
+                  [$err ?e :txn-error/txn ?t] [$err ?e :txn-error/name ?err]
+                  (txn-card ?t ?k) [$cards ?k :card/brand ?brand]]}}
+ {:id :c9 :sql "c9"
+  :question "cards with no transaction in the window"
+  :query {:find [?raw ?i]
+          :in [$ $txn $cards % ?lo ?hi]
+          :where [[$cards ?k :card/user ?raw] [$cards ?k :card/index ?i]
+                  (not (txn-card ?t ?k) [$txn ?t :txn/time ?ts]
+                       [(>= ?ts ?lo)] [(< ?ts ?hi)])]}}
+ ;; The spec's [(if ?fraud 1 0) ?f] (sum ?f) is not plannable: `if` is not
+ ;; a function. The fraud count is a second query instead.
+ {:id :c10 :sql "c10" :post :fraud-rate
+  :question "fraud rate per MCC description, MCCs with >= 1,000 transactions"
+  :query [{:find [?desc (count ?t)]
+           :in [$ $txn % ?lo ?hi]
+           :where [[$txn ?t :txn/time ?ts] [(>= ?ts ?lo)] [(< ?ts ?hi)]
+                   (txn-mcc ?t ?m) [?m :mcc/description ?desc]]
+           :having [[(>= (count ?t) 1000)]]}
+          {:find [?desc (count ?t)]
+           :in [$ $txn % ?lo ?hi]
+           :where [[$txn ?t :txn/time ?ts] [(>= ?ts ?lo)] [(< ?ts ?hi)]
+                   [$txn ?t :txn/fraud? true]
+                   (txn-mcc ?t ?m) [?m :mcc/description ?desc]]}]}
+ {:id :c11 :sql "c11"
+  :question "customers with FICO < 600 and a fraud in the window"
+  :query {:find [?pos]
+          :in [$txn $crm ?lo ?hi]
+          :where [[$crm ?c :crm/fico-score ?f] [(< ?f 600)]
+                  [$crm ?c :crm/position ?pos] [$txn ?t :txn/user ?pos]
+                  [$txn ?t :txn/fraud? true] [$txn ?t :txn/time ?ts]
+                  [(>= ?ts ?lo)] [(< ?ts ?hi)]]}}
+ {:id :c12 :sql "c12"
+  :question "merchants written with more than one MCC"
+  :query {:find [?n (count-distinct ?m)]
+          :in [$txn ?lo ?hi]
+          :where [[$txn ?t :txn/time ?ts] [(>= ?ts ?lo)] [(< ?ts ?hi)]
+                  [$txn ?t :txn/merchant-name ?n] [$txn ?t :txn/mcc ?m]]
+          :having [[(> (count-distinct ?m) 1)]]}}
+ {:id :c13 :sql "c13" :post :home-share
+  :question "each customer's transactions at their home place, of all"
+  :query [{:find [?pos (count ?t)]
+           :in [$ $txn $crm % ?lo ?hi]
+           :where [[$txn ?t :txn/time ?ts] [(>= ?ts ?lo)] [(< ?ts ?hi)]
+                   (txn-customer ?t ?c) [$crm ?c :crm/position ?pos]
+                   (txn-place ?t ?p) (customer-home ?c ?p)]}
+          {:find [?pos (count ?t)]
+           :in [$txn $crm ?lo ?hi]
+           :where [[$txn ?t :txn/time ?ts] [(>= ?ts ?lo)] [(< ?ts ?hi)]
+                   [$txn ?t :txn/user ?pos] [$crm ?c :crm/position ?pos]]}]}
+
+ ;; Bulk: placed and unplaced transactions, written in any order. Unplaced
+ ;; rows use a positive rule, not (not-join [?t] (txn-place ?t ?p)).
+ {:id :b-a1 :kind :bulk :sql "b-a1"
+  :question "contract extraction"
+  :query [{:find [?id ?pos ?k ?mcc ?chip ?amt ?fraud]
+           :in [$ $txn % ?lo ?hi]
+           :where [[$txn ?t :txn/time ?ts] [(>= ?ts ?lo)] [(< ?ts ?hi)]
+                   [$txn ?t :txn/id ?id] [$txn ?t :txn/user ?pos]
+                   (txn-place ?t ?p) [?p :place/key ?k]
+                   [$txn ?t :txn/mcc ?mcc] [$txn ?t :txn/use-chip ?chip]
+                   [$txn ?t :txn/amount ?amt] [$txn ?t :txn/fraud? ?fraud]]}
+          {:find [?id ?pos ?mcc ?chip ?amt ?fraud]
+           :in [$ $txn % ?lo ?hi]
+           :where [[$txn ?t :txn/time ?ts] [(>= ?ts ?lo)] [(< ?ts ?hi)]
+                   [$txn ?t :txn/id ?id] [$txn ?t :txn/user ?pos]
+                   (txn-unplaced ?t)
+                   [$txn ?t :txn/mcc ?mcc] [$txn ?t :txn/use-chip ?chip]
+                   [$txn ?t :txn/amount ?amt] [$txn ?t :txn/fraud? ?fraud]]}]
+  :post :bulk-rows}]
