@@ -15,6 +15,7 @@ checkouts/
 .cpcache/
 /.clj-kondo/.cache/
 /benchmarks/job/.work/
+/benchmarks/dashboard/.work/
 /doc/measurements/
 /doc/experiments/
 /doc/baselines/

@@ -4,7 +4,7 @@
  :deps {org.clojure/clojure {:mvn/version "1.12.6"}
         org.postgresql/postgresql {:mvn/version "42.7.13"}
         datalevin/datalevin {:local/root "../datalevin"}}
- :aliases {:test {:extra-paths ["examples/src" "dev/src" "test" "core/test" "local/test" "file/test" "github/test" "postgres/test"
+ :aliases {:test {:extra-paths ["examples/src" "dev/src" "benchmarks/job/src" "test" "core/test" "local/test" "file/test" "github/test" "postgres/test"
                                 "duckdb/src" "duckdb/test" "sqlite/src" "sqlite/test" "tmd/src" "tmd/test"
                                 "../datalevin/test-src"]
                   ;; Keep these versions in step with the :duckdb, :sqlite and :tmd aliases.
@@ -24,7 +24,8 @@
                     :extra-deps {org.xerial/sqlite-jdbc {:mvn/version "3.54.1.0"}}}
            :tmd {:extra-paths ["tmd/src" "tmd/test"]
                  :extra-deps {techascent/tech.ml.dataset {:mvn/version "8.027"}}}
-           :dashboard-bench {:extra-paths ["dev/src"]
+           :dashboard-bench {:extra-paths ["benchmarks/dashboard/src"
+                                            "benchmarks/job/src"]
                              :jvm-opts ["--add-opens=java.base/java.nio=ALL-UNNAMED"
                                         "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
                                         "--enable-native-access=ALL-UNNAMED"]
@@ -75,7 +76,7 @@
                     :extra-paths ["test" "github/test"]
                     :main-opts ["-m" "datalevin.federation.test-runner"
                                 "datalevin.federation.github-test"]}
-           :postgres-job {:replace-paths ["core/src" "postgres/src" "dev/src"]
+           :postgres-job {:replace-paths ["core/src" "postgres/src" "benchmarks/job/src"]
                           :jvm-opts ["-Xms1g" "-Xmx16g"
                                      "--add-opens=java.base/java.lang=ALL-UNNAMED"
                                      "--add-opens=java.base/java.nio=ALL-UNNAMED"
@@ -84,7 +85,7 @@
                                      "--enable-native-access=ALL-UNNAMED"
                                      "-Dclojure.compiler.direct-linking=true"]
                           :main-opts ["-m" "datalevin.federation.postgres-job"]}
-           :job-baselines {:replace-paths ["core/src" "postgres/src" "dev/src"]
+           :job-baselines {:replace-paths ["core/src" "postgres/src" "benchmarks/job/src"]
                            :jvm-opts ["-Xms1g" "-Xmx8g" "-XX:MaxDirectMemorySize=8g"
                                       "--add-opens=java.base/java.lang=ALL-UNNAMED"
                                       "--add-opens=java.base/java.nio=ALL-UNNAMED"
@@ -93,13 +94,13 @@
                                       "--enable-native-access=ALL-UNNAMED"
                                       "-Dclojure.compiler.direct-linking=true"]
                            :main-opts ["-m" "datalevin.federation.job-competitors"]}
-           :job-baselines-report {:extra-paths ["dev/src"]
+           :job-baselines-report {:extra-paths ["benchmarks/job/src"]
                                   :jvm-opts ["--add-opens=java.base/java.nio=ALL-UNNAMED"
                                              "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
                                              "--enable-native-access=ALL-UNNAMED"
                                              "-Dclojure.compiler.direct-linking=true"]
                                   :main-opts ["-m" "datalevin.federation.job-comparison"]}
-           :job-progress {:extra-paths ["dev/src"]
+           :job-progress {:extra-paths ["benchmarks/job/src"]
                           :jvm-opts ["-Dclojure.compiler.direct-linking=true"]
                           :main-opts ["-m" "datalevin.federation.job-progress"]}
            :postgres-job-suite {:main-opts ["-m" "datalevin.federation.postgres-job-suite"]}
