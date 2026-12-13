@@ -72,11 +72,13 @@
     (file/accept-mapping declaration (file/manifest path (random-uuid)))))
 
 (defn- source
-  [accepted]
-  (file/source accepted
-               {:path (str *dir* "/people.ednl")
-                :compute-context-id :test/export
-                :spool-directory (str *dir* "/spools")}))
+  ([accepted] (source accepted {}))
+  ([accepted options]
+   (file/source accepted
+                (merge {:path (str *dir* "/people.ednl")
+                        :compute-context-id :test/export
+                        :spool-directory (str *dir* "/spools")}
+                       options))))
 (defn- clean? [] (empty? (seq (.listFiles (io/file *dir* "spools")))))
 (defn- category
   [f]
@@ -594,7 +596,7 @@
 (deftest acquisition-statistics-estimate-scans
   ;; Validation already reads every mapped value, so the pinned snapshot's
   ;; fact and distinct counts are exact planning estimates.
-  (let [provider (source (export! records))
+  (let [provider (source (export! records) {:statistics? true})
         steps    (fn [q & inputs]
                    (->> (apply d/explain {:run? false} q provider inputs)
                         :regions
@@ -602,6 +604,28 @@
                         (filter #(= '$s (:source %)))))
         [scan]   (steps '[:find ?n :in $s :where [$s ?e :person/name ?n]])
         [const]  (steps '[:find ?e :in $s :where [$s ?e :person/name "Ada"]])
+        [bound]  (steps '[:find ?e :in $s ?name
+                          :where [$s ?e :person/name ?name]]
+                        "Grace")
+        entity   (first (first (d/q '[:find ?e :in $s :where
+                                      [$s ?e :person/name "Grace"]]
+                                    provider)))
+        [bound-e] (steps '[:find ?n :in $s ?e
+                           :where [$s ?e :person/name ?n]]
+                         entity)
+        tagged   (first (first (d/q '[:find ?e :in $s :where
+                                      [$s ?e :person/tag "blue"]]
+                                    provider)))
+        untagged (first (remove #(= tagged (first %))
+                                (d/q '[:find ?e :in $s :where
+                                       [$s ?e :person/name "Ada"]]
+                                     provider)))
+        [bound-tag] (steps '[:find ?t :in $s ?e
+                             :where [$s ?e :person/tag ?t]]
+                           tagged)
+        [bound-none] (steps '[:find ?t :in $s ?e
+                              :where [$s ?e :person/tag ?t]]
+                            (first untagged))
         [many]   (steps '[:find ?t :in $s :where [$s ?e :person/tag ?t]])]
     (is (= 3.0 (get-in scan [:estimate :rows])))
     (is (= {:kind :exact :id "file-acquisition-v1"}
@@ -610,6 +634,18 @@
     ;; Three name facts over two distinct names.
     (is (= 1.5 (get-in const [:estimate :rows])))
     (is (= :statistics (get-in const [:estimate :provenance :kind])))
+    ;; A bound value estimates like a constant, not an exact enumeration.
+    (is (= 1.5 (get-in bound [:estimate :rows])))
+    (is (= :statistics (get-in bound [:estimate :provenance :kind])))
+    ;; A bound entity matches at most one fact per one-cardinality
+    ;; attribute every record carries.
+    (is (= 1.0 (get-in bound-e [:estimate :rows])))
+    (is (= :exact (get-in bound-e [:estimate :provenance :kind])))
+    ;; Many-cardinality bound entities average facts per record instead.
+    (is (= 1.0 (get-in bound-tag [:estimate :rows])))
+    (is (= :statistics (get-in bound-tag [:estimate :provenance :kind])))
+    (is (= 1.0 (get-in bound-none [:estimate :rows])))
+    (is (= :statistics (get-in bound-none [:estimate :provenance :kind])))
     ;; Tags: red, blue for Ada; red for Grace. Duplicates and nils add none.
     (is (= 3.0 (get-in many [:estimate :rows])))
     (is (clean?))))

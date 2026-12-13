@@ -631,3 +631,48 @@
       (same '[:find (count ?e) :in $p
               :where [$p ?e :order/team ?team] [(= ?team 7.0M)]]
             false))))
+
+(deftest decimal-precision-boundaries-delegate-safely
+  ;; Equivalent literals bind at the column scale when the rescale is
+  ;; exact, even past DuckDB's 38-digit decimal limit in the literal.
+  ;; Cross-column comparisons whose common precision would exceed 38
+  ;; digits decline instead of overflowing in DuckDB.
+  (sql! (str "CREATE TABLE amounts (id BIGINT PRIMARY KEY, amount "
+             "DECIMAL(18,2), big DECIMAL(38,4), whole DECIMAL(38,0))")
+        (str "INSERT INTO amounts VALUES "
+             "(1, 12.50, 40.0000, 40), "
+             "(2, 6.25, 1.0000, "
+             "99999999999999999999999999999999999999)"))
+  (let [accepted (accept ["main" "amounts"]
+                         :test/amounts
+                         :amount/id
+                         {:amount/amount "amount"
+                          :amount/big "big"
+                          :amount/whole "whole"})
+        p        (duckdb/source accepted *profile*)
+        ;; The same engine without delegation answers through fact access.
+        core     (dissoc transport/engine :relational)
+        p0       (sql/source core accepted *profile*)
+        scale37  (.setScale 12.5M 37 java.math.RoundingMode/UNNECESSARY)
+        same     (fn [q delegate?]
+                   (is (= (set (d/q q p0)) (set (d/q q p))) (pr-str q))
+                   (is (= delegate? (delegated? q p)) (pr-str q)))]
+    (same {:find '[?a (count ?e)] :in '[$s]
+           :where [['$s '?e :amount/amount '?a]
+                   [(list '= '?a scale37)]]}
+          true)
+    (same {:find '[(count ?e)] :in '[$s]
+           :where [['$s '?e :amount/amount scale37]]}
+          true)
+    (same {:find '[?a (count ?e)] :in '[$s]
+           :where [['$s '?e :amount/amount '?a]
+                   [(list '< '?a scale37)]]}
+          true)
+    (same {:find '[?a (count ?e)] :in '[$s]
+           :where [['$s '?e :amount/amount '?a]
+                   [(list '= '?a (java.math.BigDecimal.
+                                   "1E+100000"))]]}
+          false)
+    (same '[:find (count ?e) :in $s :where [$s ?e :amount/big ?b]
+            [$s ?e :amount/whole ?w] [(= ?b ?w)]]
+          false)))

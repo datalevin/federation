@@ -622,11 +622,33 @@
     (is (thrown? clojure.lang.ExceptionInfo
                  (index! :person/tag (fn []) fail!)))
     (let [index (index! :person/tag (fn []) charge!)]
-      (is (= (:bytes index) (reduce + @charges))
-          "incremental charges sum to the index estimate")
+      (is (<= (:bytes index) (reduce + @charges)
+              (+ (:bytes index) 262144))
+          "chunked reservations cover the index estimate")
+      (is (every? #(= 262144 %) @charges)
+          "capacity is reserved in chunks, not per key")
+      (is (= 1 (count @charges)) "one token covers the whole small index")
       (is (identical? index (index! :person/tag (fn []) fail!)))
-      (is (= (:bytes index) (reduce + @charges))
-          "a cached index is not charged again to build"))))
+      (is (= [262144] @charges)
+          "a cached index is not charged again to build")
+      (is (true? ((:forget-index! data) :person/tag index)))
+      (is (nil? ((:forget-index! data) :person/tag index)))
+      (let [rebuilt (index! :person/tag (fn []) charge!)]
+        (is (not (identical? index rebuilt)))
+        (is (< (:bytes index) (reduce + @charges))
+            "an evicted index rebuilds (and charges) again")))
+    (let [big  (snapshot/capture!
+                 (ds/->dataset {:id (long-array (range 4))
+                                :tag (mapv #(str (apply str
+                                                        (repeat 5000 "x"))
+                                                  %)
+                                           (range 4))})
+                 accepted)
+          seen (atom [])]
+      ((:index! big) :person/tag (fn [])
+       (fn [b] (swap! seen conj b) :token))
+      (is (= [262144] @seen)
+          "one capacity chunk covers the large keys before retention"))))
 
 (deftest index-builds-respect-the-retained-bytes-budget
   ;; A secondary index larger than the budget is charged while it
@@ -674,4 +696,11 @@
     (is (= #{[42]} (set (d/q tight provider)))
         "the aborted builds cached nothing to fail on again")
     (is (= #{[42]} (set (d/q roomy provider))))
-    (is (= 1 (read-rows roomy)) "with room the index is built and used")))
+    (is (= 1 (read-rows roomy)) "with room the index is built and used")
+    (is (= #{[42]} (set (d/q tight provider)))
+        "a cached index over the budget falls back to a scan too")
+    (is (= n (read-rows tight)))
+    (let [mid (assoc q :query-source
+                     {:limits {:retained-bytes 5200000}})]
+      (is (= #{[42]} (set (d/q mid provider)))
+          "admission leaves room for a fetch window or falls back"))))

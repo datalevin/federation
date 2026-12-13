@@ -129,7 +129,18 @@
     (do (require! (and (= :scalar (:shape a))
                        (= :scalar (:shape b))
                        (= [:bigdec] (:types a))
-                       (= [:bigdec] (:types b))))
+                       (= [:bigdec] (:types b))
+                       ;; DuckDB compares decimals at their common
+                       ;; precision, capped at 38 digits; wider casts
+                       ;; overflow at runtime.
+                       (let [pa (first (:precisions a))
+                             pb (first (:precisions b))
+                             sa (first (:scales a))
+                             sb (first (:scales b))]
+                         (and pa pb sa sb
+                              (<= (+ (max (- pa sa) (- pb sb))
+                                     (max sa sb))
+                                  38)))))
         (str (first (:sql a)) " = " (first (:sql b))))))
 
 (defn- integral-param
@@ -144,6 +155,27 @@
         (try (.longValueExact ^java.math.BigInteger x)
              (catch ArithmeticException _ nil))))
 
+(defn- decimal-param
+  "Literal x rescaled exactly to a column's scale, or declined when the
+  rescale is inexact or the result needs more than DuckDB's 38 decimal
+  digits. Rescaling preserves every comparison, ordered or equal. The
+  projected precision (existing precision plus the scale shift) is
+  checked before expanding: rescaling a compact 1E+100000 would
+  otherwise allocate the full expanded unscaled value first."
+  [x s]
+  (let [y (if (some? s)
+            (do (require! (or (zero? (.signum ^BigDecimal x))
+                              (<= (+ (.precision ^BigDecimal x)
+                                     (long s)
+                                     (- (.scale ^BigDecimal x)))
+                                  38)))
+                (try (.setScale ^BigDecimal x (int s)
+                                java.math.RoundingMode/UNNECESSARY)
+                     (catch ArithmeticException _ (unsupported!))))
+            x)]
+    (require! (<= (.precision ^BigDecimal y) 38))
+    y))
+
 (defn- literal-sql
   "Equality of an expression with a known value. Floating values are
   declined: Datalevin tells -0.0 from 0.0 where SQL equality does not.
@@ -151,25 +183,34 @@
   different scale never matches. :equiv is predicate and pattern-constant
   equivalence, which follows Clojure numeric equality across scale and
   integral representation. Unconvertible values decline the plan."
-  [mode {:keys [shape type types sql scales]} x]
+  [mode {:keys [shape type types sql scales precisions]} x]
   (let [xs (case shape
              :ref (do (require! (and (ref/entity-ref? x)
                                      (value/matches-type? type x)))
                       (ref/key-tuple x))
              :scalar [x])]
     (require! (= (count xs) (count sql)))
-    (let [parts (map (fn [field t s x]
+    (let [parts (map (fn [field t s p x]
                        (cond
                          ;; A column holds values of its own scale only,
                          ;; so under query-key equality only a scale
                          ;; match can succeed. Equivalence compares
-                         ;; numeric value regardless of scale.
+                         ;; numeric value regardless of scale, but the
+                         ;; literal binds at the column scale so DuckDB
+                         ;; never sees a wider decimal than the column.
                          (= :bigdec t)
                          (if (instance? BigDecimal x)
-                           (if (and (= :strict mode)
-                                    (not= s (.scale ^BigDecimal x)))
-                             ["FALSE" []]
-                             [(str field " = ?") [x]])
+                           (cond (and (= :strict mode)
+                                      (not= s (.scale ^BigDecimal x)))
+                                 ["FALSE" []]
+                                 (and (= :strict mode) p
+                                      (< p (.precision ^BigDecimal x)))
+                                 ["FALSE" []]
+                                 (= :strict mode)
+                                 [(str field " = ?") [x]]
+                                 :else
+                                 [(str field " = ?")
+                                  [(decimal-param x s)]])
                            (unsupported!))
                          (= :long t)
                          (if (= :strict mode)
@@ -185,6 +226,7 @@
                      sql
                      types
                      scales
+                     (or precisions (repeat nil))
                      xs)]
       [(conjunction (map first parts)) (vec (mapcat second parts))])))
 
@@ -194,7 +236,7 @@
 (defn- ordered-sql
   "`expr op x` as Datalevin's compare decides it. Clojure's compare treats
   NaN as equal to every number, so NaN satisfies <= and >= but not < or >."
-  [{:keys [shape types sql]} op x {:keys [nan]}]
+  [{:keys [shape types sql scales]} op x {:keys [nan]}]
   (require! (and (= :scalar shape)
                  (comparisons op)))
   (let [t     (first types)
@@ -205,7 +247,7 @@
           [cmp [(long x)]]
           (and (= :bigdec t)
                (or (int? x) (decimal? x)))
-          [cmp [(bigdec x)]]
+          [cmp [(decimal-param (bigdec x) (first scales))]]
           (and (#{:double :float} t)
                (or (int? x)
                    (and (double? x)

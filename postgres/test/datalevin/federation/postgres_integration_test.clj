@@ -6459,3 +6459,87 @@
              (d/q (assoc listed :where ['[$p ?e :note/v ?v] clause])
                   provider))
           (pr-str (class clause))))))
+
+(deftest grouped-joins-aggregate-the-source-part-first
+  ;; Spend per customer state, with customers in another compute context.
+  ;; Under a small memory limit the joined rows do not fit, so the query
+  ;; reruns split: PostgreSQL sums per user, and the outer query combines
+  ;; the sums over the customers. The answer equals the unsplit query's
+  ;; under the default limits, including duplicate customers and unmatched
+  ;; users.
+  (sql! (str "CREATE TABLE " (table "spend")
+             " (id bigint PRIMARY KEY, usr bigint NOT NULL,"
+             " amount numeric(10,2) NOT NULL, ts bigint NOT NULL)"))
+  (sql! (str "INSERT INTO " (table "spend")
+             " SELECT i, i % 7, (i % 13) * 1.25, i"
+             " FROM generate_series(1, 50000) i"))
+  ;; Users 1 and 2 have two customers each, in one and in two states;
+  ;; user 6 has none and user 9 has no spend.
+  (sql! (str "CREATE TABLE " (table "customers")
+             " (id bigint PRIMARY KEY, pos bigint NOT NULL,"
+             " state text NOT NULL)"))
+  (sql! (str "INSERT INTO " (table "customers") " VALUES"
+             " (1, 1, 'CA'), (2, 1, 'CA'), (3, 2, 'CA'), (4, 2, 'NY'),"
+             " (5, 3, 'NY'), (6, 4, 'WA'), (7, 5, 'WA'), (8, 0, 'OR'),"
+             " (9, 9, 'OR')"))
+  (let [provider  (pg/source (accept-relation "spend"
+                                              {:spend/user "usr"
+                                               :spend/amount "amount"
+                                               :spend/ts "ts"})
+                             *profile*)
+        customers (pg/source (accept-relation "customers"
+                                              {:cust/pos "pos"
+                                               :cust/state "state"}
+                                              {:relation-id :test/customers
+                                               :identity-attribute :cust/id})
+                             (assoc *profile*
+                                    :compute-context-id :test/customers))
+        sum-q     '{:find [?st (sum ?amt)]
+                    :with [?t]
+                    :in [$k $s ?lo ?hi]
+                    :where [[$s ?t :spend/ts ?ts] [(>= ?ts ?lo)]
+                            [(< ?ts ?hi)]
+                            [$s ?t :spend/amount ?amt] [$s ?t :spend/user ?u]
+                            [$k ?c :cust/pos ?u] [$k ?c :cust/state ?st]]}
+        count-q   '{:find [?st (count ?t)]
+                    :in [$k $s]
+                    :where [[$s ?t :spend/user ?u]
+                            [$k ?c :cust/pos ?u] [$k ?c :cust/state ?st]]}
+        small     #(assoc-in % [:query-source :limits :retained-bytes]
+                             (* 128 1024 1024))
+        off       #(assoc-in % [:query-source :planning :pre-aggregate?]
+                             false)]
+    (doseq [[q args n] [[sum-q [customers provider 100 40000] 4]
+                        [count-q [customers provider] 4]
+                        [(assoc count-q :having '[[(> (count ?t) 8000)]])
+                         [customers provider] 3]]]
+      (let [whole (apply d/q (off q) args)
+            q     (small q)
+            split (apply d/q q args)
+            plan  (apply d/explain {:run? true} q args)]
+        (is (= :query-source/limit (category #(apply d/q (off q) args))))
+        (is (= n (count split)))
+        ;; Aggregate results come back as a set or a vector depending on
+        ;; the plan, with or without the rewrite.
+        (is (= (set whole) (set split)) (pr-str (:find q)))
+        ;; PostgreSQL grouped the source part; the outer query never read
+        ;; the spend table.
+        (is (= '?u (first (get-in plan [:pre-aggregate :inner-query :find]))))
+        (is (relational-plan? (get-in plan [:pre-aggregate :inner])))
+        (is (not-any? #(= '$s (:source-symbol %)) (:cursors plan)))))
+    ;; Without statistics the estimates cannot show the split is cheaper,
+    ;; so a plan that fits is not split.
+    (is (nil? (:pre-aggregate (d/explain {:run? true} sum-q
+                                         customers provider 100 1700))))
+    ;; With them, 7 groups against 39,900 rows split up front, in plans too.
+    (sql! (str "ANALYZE " (table "spend")))
+    (let [args [customers provider 100 40000]
+          plan (apply d/explain {:run? false} sum-q args)]
+      (is (= '[?u (sum ?amt)] (get-in plan [:pre-aggregate :inner-query
+                                             :find])))
+      (is (= (set (apply d/q (off sum-q) args)) (set (apply d/q sum-q args))))
+      ;; A filter on the rest lets placement restrict the source instead.
+      (is (nil? (:pre-aggregate
+                  (apply d/explain {:run? false}
+                         (update sum-q :where conj '[(= ?st "CA")]) args)))))
+    (is (zero? (:live-sessions (pg/statistics provider))))))

@@ -6,7 +6,7 @@
    [datalevin.query.source.value :as value])
   (:import
    [java.util UUID]
-   [datalevin.utl QueryKey]))
+   [datalevin.utl QueryKey QueryKey$KeyMap]))
 
 (defn- fail!
   [error phase]
@@ -165,58 +165,117 @@
    :max-binding-bytes 262144
    :max-request-binding-rows 256})
 
-(defn- next-match
-  [plan facts inputs position check! metrics]
-  (let [dependent?  (boolean (seq (:requires plan)))
-        input-count (if dependent? (count inputs) 1)]
-    (loop [b (if dependent? (first position) 0)
-           f (if dependent? (second position) position)]
+(defn- term-position
+  [kind]
+  (case kind
+    :entity-lookup 0
+    :value-lookup 2
+    nil))
+
+(defn- binding-index
+  "Strict query-key index of incoming bindings by their required value:
+  value -> input positions. Bounded by the binding limits checked at
+  open (256 rows / 262144 bytes), so a dependent batch scans the facts
+  once against it instead of restarting the scan per binding."
+  [inputs]
+  (let [^QueryKey$KeyMap index (QueryKey$KeyMap.)]
+    (doseq [[i input] (map-indexed vector inputs)]
+      (let [v (first (:values input))]
+        (.put index v (conj (or (.get index v) []) i))))
+    index))
+
+(defn- next-indexed-match
+  "One fact-major step: position is [fact input-offset], the offset
+  into the binding bucket for the fact's required term. Rows carry
+  their binding id, so core fans them out by id regardless of order."
+  [plan facts inputs position check! metrics index]
+  (let [key-position (term-position (:kind plan))
+        variables    (map :variable (:requires plan))]
+    (loop [f (first position)
+           i (second position)]
       (check!)
-      (cond (= b input-count) nil
-            (= f (count facts)) (when dependent? (recur (inc b) 0))
-            :else
-            (let [fact     (nth facts f)
-                  input    (when dependent? (nth inputs b))
-                  bindings (if dependent?
-                             (merge (:bindings plan)
-                                    (zipmap (map :variable (:requires plan))
-                                            (:values input)))
-                             (:bindings plan))
+      (when (< f (count facts))
+        (let [fact   (nth facts f)
+              key    (nth fact key-position)
+              bucket (when (some? key)
+                       (.get ^QueryKey$KeyMap index key))]
+          (if (or (nil? bucket) (<= (count bucket) i))
+            (do (swap! metrics update :read-rows inc)
+                (recur (inc f) 0))
+            (let [input    (nth inputs (nth bucket i))
+                  bindings (merge (:bindings plan)
+                                  (zipmap variables (:values input)))
                   match    (when (and (some? (first fact))
                                       (some? (nth fact 2)))
-                             (match-row bindings (:terms (:clause plan)) fact))]
-              (swap! metrics update :read-rows inc)
+                             (match-row bindings
+                                        (:terms (:clause plan))
+                                        fact))]
+              (when (zero? i) (swap! metrics update :read-rows inc))
               (if match
-                {:position (if dependent? [b (inc f)] (inc f))
+                {:position [f (inc i)]
                  :row (mapv match (map :variable (:columns plan)))
                  :id (:binding-id input)}
-                (recur b (inc f))))))))
+                (recur f (inc i))))))))))
+
+(defn- next-match
+  [plan facts inputs position check! metrics index]
+  (if index
+    (next-indexed-match plan facts inputs position check! metrics index)
+    (let [dependent?  (boolean (seq (:requires plan)))
+          input-count (if dependent? (count inputs) 1)]
+      (loop [b (if dependent? (first position) 0)
+             f (if dependent? (second position) position)]
+        (check!)
+        (cond (= b input-count) nil
+              (= f (count facts)) (when dependent? (recur (inc b) 0))
+              :else
+              (let [fact     (nth facts f)
+                    input    (when dependent? (nth inputs b))
+                    bindings (if dependent?
+                               (merge (:bindings plan)
+                                      (zipmap (map :variable (:requires plan))
+                                              (:values input)))
+                               (:bindings plan))
+                    match    (when (and (some? (first fact))
+                                        (some? (nth fact 2)))
+                               (match-row bindings
+                                          (:terms (:clause plan))
+                                          fact))]
+                (swap! metrics update :read-rows inc)
+                (if match
+                  {:position (if dependent? [b (inc f)] (inc f))
+                   :row (mapv match (map :variable (:columns plan)))
+                   :id (:binding-id input)}
+                  (recur b (inc f)))))))))
 
 (defn- at-end?
-  [facts inputs dependent? position]
-  (if dependent?
-    (or (= (first position) (count inputs))
-        (and (= (first position) (dec (count inputs)))
-             (= (second position) (count facts))))
-    (= position (count facts))))
+  [facts inputs dependent? position indexed?]
+  (if indexed?
+    (= (first position) (count facts))
+    (if dependent?
+      (or (= (first position) (count inputs))
+          (and (= (first position) (dec (count inputs)))
+               (= (second position) (count facts))))
+      (= position (count facts)))))
 
 (defn- batch-window
-  [plan facts inputs start check! metrics max-rows max-bytes]
+  [plan facts inputs start check! metrics index max-rows max-bytes]
   ;; The sizing pass borrows one projected row at a time from the pinned
   ;; view. No unadmitted result buffer is built, including for dependent
   ;; bindings.
   (let [dependent? (boolean (seq (:requires plan)))
+        indexed?   (some? index)
         columns    (:columns plan)]
     (loop [p     start
            n     0
            bytes 0]
-      (if (or (= n max-rows) (at-end? facts inputs dependent? p))
+      (if (or (= n max-rows) (at-end? facts inputs dependent? p indexed?))
         {:end p
          :row-count n
          :byte-count bytes
-         :exhausted? (at-end? facts inputs dependent? p)}
+         :exhausted? (at-end? facts inputs dependent? p indexed?)}
         (if-let [{:keys [position row id]}
-                 (next-match plan facts inputs p check! metrics)]
+                 (next-match plan facts inputs p check! metrics index)]
           (let [candidate
                 (try (bounded-charge
                        check!
@@ -246,13 +305,15 @@
             (if candidate
               (recur position (inc n) (long candidate))
               {:end p :row-count n :byte-count bytes :exhausted? false}))
-          {:end (if dependent? [(count inputs) 0] (count facts))
+          {:end (if indexed?
+                  [(count facts) 0]
+                  (if dependent? [(count inputs) 0] (count facts)))
            :row-count n
            :byte-count bytes
            :exhausted? true})))))
 
 (defn- copy-window
-  [plan facts inputs start n check! metrics]
+  [plan facts inputs start n check! metrics index]
   (loop [p         start
          remaining n
          rows      (transient [])
@@ -260,7 +321,7 @@
     (if (zero? remaining)
       {:rows (persistent! rows) :ids (when ids (persistent! ids))}
       (let [{:keys [position row id]}
-            (next-match plan facts inputs p check! metrics)]
+            (next-match plan facts inputs p check! metrics index)]
         (when-not row (fail! :query-source/invalid :batch))
         (recur position
                (dec remaining)
@@ -283,6 +344,10 @@
           facts      @snapshot
           inputs     (when bindings @bindings)
           dependent? (boolean (seq (:requires plan)))
+          index      (when (and dependent?
+                                (= 1 (count (:requires plan)))
+                                (term-position (:kind plan)))
+                       (binding-index inputs))
           columns    (:columns plan)
           check!     #(do (active! state control)
                           (active! session-state control))
@@ -295,6 +360,7 @@
                             start
                             check!
                             metrics
+                            index
                             (long max-rows)
                             (long max-bytes))
 
@@ -318,7 +384,8 @@
                                            :in-flight-batches 1}))]
           (try
             (let [{:keys [rows ids]}
-                  (copy-window plan facts inputs start row-count check! metrics)
+                  (copy-window plan facts inputs start row-count check! metrics
+                               index)
 
                   bytes
                   (bounded-charge

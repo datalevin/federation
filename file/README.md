@@ -151,6 +151,7 @@ source object.
 | `:open-input` | Function receiving the acquisition request and returning an `InputStream`. |
 | `:reopen` | `:many` by default; `:once` permits only one acquisition attempt. |
 | `:spool-directory` | Existing directory for temporary snapshot copies; defaults to the system temporary directory. |
+| `:statistics?` | Report exact scan counts, gathered while validating, to the planner. Defaults to `true`; `false` reports unknown counts. |
 
 A custom opener must use the request's control to bound setup and return promptly.
 The adapter owns and closes the returned stream; closing it must unblock reads.

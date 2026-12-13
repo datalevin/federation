@@ -647,8 +647,10 @@
                           (if (:exhausted? batch)
                             (conj out batch)
                             (recur (conj out batch)))))]
-          (is (= [[2 "two"] [1 "one"]] (vec (mapcat :rows batches))))
-          (is (= [11 13] (vec (mapcat :binding-ids batches))))
+          ;; Facts stream once, so batches arrive in fact order; each
+          ;; row is tagged with its binding id for core to fan out.
+          (is (= #{[1 "one"] [2 "two"]} (set (mapcat :rows batches))))
+          (is (= #{11 13} (set (mapcat :binding-ids batches))))
           (is (true? (:exhausted? (last batches)))))))))
 
 (deftest dependent-open-preflight-stops-before-later-binding-metadata

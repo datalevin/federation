@@ -467,12 +467,25 @@
                                         :category :batch-bytes
                                         :maximum max-bytes
                                         :attempted first-charge})))
-        window       (max (long first-charge)
-                          (min (long max-bytes) (long window-cap)))
+        window       (volatile! (max (long first-charge)
+                                     (min (long max-bytes)
+                                          (long window-cap))))
+        ;; Admission may have left less than a full window: shrink to
+        ;; the smallest viable batch instead of failing the fetch.
         reservation  (when (pos? first-charge)
-                       (spi/reserve! control
-                                     {:retained-bytes window
-                                      :in-flight-batches 1}))]
+                       (try (spi/reserve! control
+                                          {:retained-bytes @window
+                                           :in-flight-batches 1})
+                            (catch clojure.lang.ExceptionInfo e
+                              (if (and (= :query-source/limit
+                                          (:error (ex-data e)))
+                                       (< (long first-charge) @window))
+                                (do (vreset! window (long first-charge))
+                                    (spi/reserve!
+                                     control
+                                     {:retained-bytes @window
+                                      :in-flight-batches 1}))
+                                (throw e)))))]
     (try
       ;; The batch charge is its fixed overhead plus a sum over rows, so
       ;; the running total is the charge of the owned batch, as core
@@ -488,7 +501,7 @@
                     (let [candidate (if (empty? rows)
                                       first-charge
                                       (+' bytes (row-charge entry)))]
-                      (if (> candidate window)
+                      (if (> candidate @window)
                         [rows ids bytes]
                         (let [owned (value/owned-copy (first entry) observe!)]
                           (swap! state update :queue pop)
@@ -577,70 +590,104 @@
                             (get-in request [:limits :binding-bytes])))
                 (fail! :query-source/limit :open)))
           (ensure! (not (contains? open :bindings)) :open))
-        (let [data   @pinned
-              tokens (atom [])
-              charge! (fn [bytes]
-                        (swap! tokens conj
-                               (spi/reserve! control
-                                             {:retained-bytes bytes})))
-              built  (when (= :index-lookup (:kind plan))
-                       (try ((:index! data)
-                             (:attribute (first (filter #(= (:anchor plan)
-                                                            (:id %))
-                                                        (:clauses plan))))
-                             #(active! state control)
-                             charge!)
-                            (catch Throwable e
-                              (run! spi/release! @tokens)
-                              (reset! tokens [])
-                              (if (and (empty? requires)
-                                       (= :query-source/limit
-                                          (:error (ex-data e))))
-                                ::scan
-                                (throw e)))))
-              index  (when (map? built) built)
-              token  (spi/reserve! control
-                                   {:retained-bytes
-                                    (+ 4096
-                                       (* 2 (:ref-bytes data))
-                                       (if (seq @tokens)
-                                         0
-                                         (:bytes index 0))
-                                       (* 3 (value/value-charge inputs)))})
-              tokens (conj @tokens token)]
-          (try (let [tasks  (tasks data
-                                   (if (= ::scan built)
-                                     (assoc plan
-                                            :kind :attribute-enumeration)
-                                     plan)
-                                   inputs (:rows-of index))
-                     cursor (->Cursor control
-                                      (atom (row-projector
-                                              data
-                                              identity-attribute
-                                              plan
-                                              (throttled 4096
-                                                         #(active! state
-                                                                   control))))
-                                      tasks
-                                      (:columns plan)
-                                      (if tasks (count tasks) (:rows data))
-                                      (boolean (seq requires))
-                                      (window-cap request)
-                                      (atom {:index 0})
-                                      state
-                                      (atom {:batches 0
-                                             :rows 0
-                                             :charged-bytes 0
-                                             :read-rows 0
-                                             :read-bytes nil
-                                             :external-requests 0
-                                             :elapsed-ns 0})
-                                      tokens
-                                      #(swap! state dissoc :cursor))]
-                 (swap! state assoc :cursor cursor)
-                 cursor)
-               (catch Throwable e (run! spi/release! tokens) (throw e)))))))
+        (let [data      @pinned
+              attribute (when (= :index-lookup (:kind plan))
+                          (:attribute (first (filter #(= (:anchor plan)
+                                                         (:id %))
+                                                     (:clauses plan)))))
+              tokens    (atom [])
+              built     (atom nil)
+              charge!   (fn [bytes]
+                          (swap! tokens conj
+                                 (spi/reserve! control
+                                               {:retained-bytes bytes})))
+              admit     (fn [index]
+                          (swap! tokens conj
+                                 (spi/reserve!
+                                  control
+                                  {:retained-bytes
+                                   (+ 4096
+                                      (* 2 (:ref-bytes data))
+                                      (if (seq @tokens)
+                                        0
+                                        (:bytes index 0))
+                                      (* 3 (value/value-charge
+                                            inputs)))}))
+                          ;; Probe: a fetch window must fit alongside
+                          ;; admission, or the cursor strands at fetch
+                          ;; time. Released at once; fetch re-reserves
+                          ;; its (possibly shrunk) window per batch.
+                          (when index
+                            (let [probe (spi/reserve!
+                                          control
+                                          {:retained-bytes
+                                           (window-cap request)})]
+                              (spi/release! probe))))
+              forget!   (fn []
+                          (when @built
+                            ((:forget-index! data) attribute @built)
+                            (reset! built nil)))
+              release!  (fn []
+                          (run! spi/release! @tokens)
+                          (reset! tokens []))]
+          (try
+            (let [outcome (try (let [index (when attribute
+                                             ((:index! data)
+                                              attribute
+                                              #(active! state control)
+                                              charge!))]
+                                 (when (seq @tokens)
+                                   (reset! built index))
+                                 (admit index)
+                                 (or index ::none))
+                               (catch Throwable e
+                                 (release!)
+                                 (forget!)
+                                 (if (and attribute ;; scan fallback is for index plans only
+                                                 (empty? requires)
+                                          (= :query-source/limit
+                                             (:error (ex-data e))))
+                                   ::scan
+                                   (throw e))))
+                  scan?   (= ::scan outcome)
+                  index   (when (map? outcome) outcome)]
+              (when scan? (admit nil))
+              (let [tasks  (tasks data
+                                  (if scan?
+                                    (assoc plan
+                                           :kind :attribute-enumeration)
+                                    plan)
+                                  inputs (:rows-of index))
+                    cursor (->Cursor control
+                                     (atom (row-projector
+                                            data
+                                            identity-attribute
+                                            plan
+                                            (throttled 4096
+                                                       #(active! state
+                                                                 control))))
+                                     tasks
+                                     (:columns plan)
+                                     (if tasks (count tasks) (:rows data))
+                                     (boolean (seq requires))
+                                     (window-cap request)
+                                     (atom {:index 0})
+                                     state
+                                     (atom {:batches 0
+                                            :rows 0
+                                            :charged-bytes 0
+                                            :read-rows 0
+                                            :read-bytes nil
+                                            :external-requests 0
+                                            :elapsed-ns 0})
+                                     @tokens
+                                     #(swap! state dissoc :cursor))]
+                (swap! state assoc :cursor cursor)
+                cursor))
+            (catch Throwable e
+              (release!)
+              (forget!)
+              (throw e))))))) 
   (-cancel-session! [_ _] (swap! state assoc :cancelled? true) nil)
   (-close-session! [_]
     (let [[before _] (swap-vals! state (constantly {:closed? true}))]

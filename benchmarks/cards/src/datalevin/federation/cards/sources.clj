@@ -109,7 +109,9 @@
                                       (map (fn [[a [k t]]] [a (field k t)]))
                                       attributes)}
                    (export/manifest path (random-uuid)))]
-    (export/source accepted {:path path :compute-context-id relation})))
+    (export/source accepted {:path path
+                             :compute-context-id relation
+                             :statistics? true})))
 
 (defn exports
   "{:crm :mcc} sources over the exports directory."

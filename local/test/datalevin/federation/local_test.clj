@@ -312,6 +312,21 @@
                                (assoc :query-source {:limits {:result-rows 1}}))
                            s))))))
 
+(deftest dependent-lookups-scan-facts-once-per-pass
+  (let [s       (pair-source descriptor
+                             (mapv #(vector % (str "v" %)) (range 1000)))
+        seed    (mapv vector (range 100))
+        query   '{:find [?id ?value]
+                  :in [$seed $s]
+                  :where [[$seed ?id] [$s ?id :row/value ?value]]}
+        explain (d/explain {:run? true} query seed s)
+        reads   (reduce + (map #(get-in % [:metrics :read-rows])
+                               (:cursors explain)))]
+    (is (= (set (for [i (range 100)] [i (str "v" i)]))
+           (set (d/q query seed s))))
+    (is (<= reads 2000)
+        "one fact scan per sizing/copy pass, not one per binding")))
+
 (deftest decimal-join-and-predicate-semantics
   (let [info (fake/row-info :bigdec)
         rows [[1 1.0M] [2 1.00M] [3 2M]]

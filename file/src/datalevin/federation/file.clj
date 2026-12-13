@@ -404,7 +404,9 @@
       (let [attributes (keys (get-in compiled [:accepted :attributes]))
             counts     (HashMap.)
             seen       (HashMap.)
-            tracking   (atom {:reservations [] :chunks #{}})
+            tracking   (atom {:reservations []
+                                  :chunks #{}
+                                  :stopped? (false? (:statistics? profile))})
             validating (System/nanoTime)]
         (try
           (with-open [input (path-input (.toFile ^Path @path))]
@@ -453,6 +455,10 @@
                            [attribute
                             {:facts (long (.getOrDefault counts attribute 0))
                              :distinct d
+                             :cardinality (get-in compiled
+                                                    [:accepted :attributes
+                                                     attribute
+                                                     :cardinality])
                              :capped? (or (:stopped? @tracking)
                                           (>= d (long distinct-cap)))}])))
                   attributes)}}
@@ -711,23 +717,42 @@
 
 (defn- scan-estimate
   "Rows one scan of `clause` returns, from the statistics of this session's
-  pinned snapshot: exact for an enumeration, facts per distinct value for a
-  constant value."
-  [statistics clause]
-  (let [[_ attribute-term value-term] (:terms clause)
-        {:keys [facts distinct capped?]}
-        (get-in statistics [:attributes (second attribute-term)])]
+  pinned snapshot: exact for an enumeration, facts per distinct value for
+  a constant or bound value, and facts per record for a bound entity.
+  A bound entity is exact only for a cardinality-one attribute every
+  record carries, where it always produces its one fact."
+  [statistics bindings clause]
+  (let [[entity-term attribute-term value-term] (:terms clause)
+        {:keys [facts distinct cardinality capped?]}
+        (get-in statistics [:attributes (second attribute-term)])
+        records (:records statistics)]
     (if (nil? facts)
       (unknown-estimate)
-      (let [constant? (= :const (first value-term))]
+      (let [known?        (fn [[tag x]]
+                            (or (= :const tag)
+                                (and (= :var tag)
+                                     (contains? bindings x))))
+            entity-bound? (known? entity-term)
+            value-known?  (known? value-term)
+            exact-one?    (and entity-bound?
+                               (= :one cardinality)
+                               (some? records)
+                               (pos? (long records))
+                               (= facts (long records)))
+            averaged?     (and (not exact-one?)
+                               (or entity-bound? value-known?))]
         (merge (unknown-estimate)
-               {:rows (double (if constant?
-                                (/ (double facts) (max 1 (long distinct)))
-                                facts))
+               {:rows (double
+                       (cond exact-one?   1
+                             entity-bound? (/ (double facts)
+                                              (max 1 (long (or records 0))))
+                             averaged?    (/ (double facts)
+                                             (max 1 (long distinct)))
+                             :else        facts))
                 :run-ns (:scan-ns statistics)
                 :requests-per-open 0
-                :confidence (if (and constant? capped?) :medium :high)
-                :provenance {:kind (if constant? :statistics :exact)
+                :confidence (if (and averaged? capped?) :medium :high)
+                :provenance {:kind (if averaged? :statistics :exact)
                              :id "file-acquisition-v1"
                              :observed-at-ms (:observed-at-ms statistics)
                              :valid-for-ms nil}})))))
@@ -742,16 +767,18 @@
       (ensure! (and (identical? this (:owner session))
                     (= descriptor (:source-descriptor request)))
                :planning)
-      (let [statistics (:statistics @(:state session))
-            rows       (keep #(when (= :pattern (:kind %))
-                                (:rows (scan-estimate statistics %)))
-                             (:clauses request))]
-        {:rows (when (seq rows) (reduce min rows))
-         :relation-rows (some-> (:records statistics) double)
-         :batch-rows 4096
-         :request-ns (:scan-ns statistics)
-         :probe-requests 0
-         :estimated-ns 0})))
+      (when-let [statistics (:statistics @(:state session))]
+        (let [rows (keep #(when (= :pattern (:kind %))
+                            (:rows (scan-estimate statistics
+                                                  (:bindings request)
+                                                  %)))
+                         (:clauses request))]
+          {:rows (when (seq rows) (reduce min rows))
+           :relation-rows (some-> (:records statistics) double)
+           :batch-rows 4096
+           :request-ns (:scan-ns statistics)
+           :probe-requests 0
+           :estimated-ns 0}))))
   (-prepare-estimates [_ _ _ _] nil)
   spi/IQuerySource
   (-source-info [_] descriptor)
@@ -800,7 +827,10 @@
                                     request
                                     info
                                     (atom {:plans {} :cursors #{}
-                                           :statistics (:statistics @pinned)})
+                                           :statistics
+                                           (when-not (false?
+                                                       (:statistics? profile))
+                                             (:statistics @pinned))})
                                     (atom [metadata (:reservation @pinned)])
                                     (:path @pinned)
                                     (atom nil)
@@ -873,6 +903,7 @@
                                      :max-binding-bytes 262144
                                      :max-request-binding-rows 256}
                        :estimate (scan-estimate (:statistics @state)
+                                                (:bindings request)
                                                 clause)
                        :explain {:label (:scan-label adapter)}})
                     (catch Throwable e (spi/release! reservation) (throw e)))))
@@ -885,6 +916,8 @@
   promptly, using its control to bound setup. The adapter owns the returned
   stream. :reopen :once consumes one acquisition attempt; :many is the default.
   :spool-directory optionally selects a private local scratch directory.
+  Exact scan counts gathered while validating guide planning; set
+  :statistics? false to report unknown counts instead.
   Offers scan accesses only, exact snapshot replay, and no provider fusion."
   ([accepted profile] (source accepted profile edn-lines))
   ([accepted profile adapter]
@@ -899,8 +932,9 @@
                    (#{:once :many} (get profile :reopen :many))
                    (or (not (contains? profile :spool-directory))
                        (string? (:spool-directory profile)))
+                   (boolean? (get profile :statistics? true))
                    (every? #{:path :open-input :compute-context-id :reopen
-                             :spool-directory}
+                             :spool-directory :statistics?}
                            (keys profile)))
               :descriptor)
      (->ExportSource descriptor

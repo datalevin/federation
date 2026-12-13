@@ -92,45 +92,53 @@
 (defn- build-index
   "Rows by value for one column: {:rows-of (fn [v] IntArrayList-or-nil)
   :bytes n}, the lists in ascending row order.
-  Checks cancellation every 4096 rows and charges the growing estimate
-  through charge! (delta bytes), which may throw to abort the build;
-  the caller retains nothing when it does."
+  Checks cancellation every 4096 rows and reserves capacity through
+  charge! (delta bytes), which may throw to abort the build; the
+  caller retains nothing when it does. Capacity is reserved in
+  256 KiB chunks ahead of growth and consumed as keys are inserted:
+  a new distinct key's entry and value charge are covered before it
+  is retained, so per-key reservation tokens never accumulate."
   [read type n check! charge!]
   (let [long? (= :long type)
         ^LongObjectHashMap longs (when long? (LongObjectHashMap.))
         ^QueryKey$KeyMap values (when-not long? (QueryKey$KeyMap.))
         key-bytes (volatile! 0)
-        charged   (volatile! 0)
-        charge-to! (fn [rows]
-                     (let [target (+ 256 (* 4 (long rows))
-                                     (* 80 (if long?
-                                             (.size longs)
-                                             (.size values)))
-                                     (long @key-bytes))
-                           delta  (- target @charged)]
-                       (when (pos? delta)
-                         (charge! delta)
-                         (vreset! charged target))))]
+        reserved  (volatile! 0)
+        ensure-reserved!
+        (fn [rows extra-distinct extra-key-bytes]
+          (let [target (+ 256 (* 4 (long rows))
+                          (* 80 (+ (if long?
+                                     (.size longs)
+                                     (.size values))
+                                   extra-distinct))
+                          (+ (long @key-bytes) extra-key-bytes))]
+            (while (< @reserved target)
+              (charge! 262144)
+              (vswap! reserved + 262144))))]
     (dotimes [row n]
       (when (zero? (bit-and row 4095))
         (check!)
-        (charge-to! row))
+        (ensure-reserved! row 0 0))
       (when-some [v (read row nil)]
-        (let [^IntArrayList rows
-              (if long?
-                (or (.get longs (long v))
-                    (let [l (IntArrayList.)]
-                      (.put longs (long v) l)
-                      l))
-                (or (.get values v)
-                    (let [l (IntArrayList.)]
-                      (.put values v l)
-                      (vswap! key-bytes + (long (value/value-charge v)))
-                      l)))]
-          (.add rows (int row)))))
+        (let [^IntArrayList existing (if long?
+                                       (.get longs (long v))
+                                       (.get values v))]
+          (if existing
+            (do (ensure-reserved! (inc row) 0 0)
+                (.add existing (int row)))
+            (let [key-charge (if long?
+                               0
+                               (long (value/value-charge v)))]
+              (ensure-reserved! (inc row) 1 key-charge)
+              (let [l (IntArrayList.)]
+                (if long?
+                  (.put longs (long v) l)
+                  (do (.put values v l)
+                      (vswap! key-bytes + key-charge)))
+                (.add l (int row))))))))
     (let [lists (if long? (.values longs) (.values values))]
       (doseq [^IntArrayList l lists] (.trimToSize l))
-      (charge-to! n)
+      (ensure-reserved! n 0 0)
       {:rows-of
        (if long? (fn [v] (.get longs (long v))) (fn [v] (.get values v)))
 
@@ -181,6 +189,11 @@
                                                       charge!)]
                                (swap! indexes assoc attribute index)
                                index)))))
+          forget-index! (fn [attribute index]
+                          (locking (locks attribute)
+                            (when (identical? index (get @indexes attribute))
+                              (swap! indexes dissoc attribute)
+                              true)))
           checked-ref (fn [key]
                         (try (make-ref key)
                              (catch clojure.lang.ExceptionInfo _
@@ -271,6 +284,7 @@
        :make-ref make-ref
        :indexed? (fn [attribute] (contains? locks attribute))
        :index! index!
+        :forget-index! forget-index!
        :row-of-ref (fn [entity]
                      (when (ours? entity) (row-of-key (ref/key-tuple entity))))
        ;; The identity value is the key, or the key tuple for a composite
