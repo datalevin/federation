@@ -1518,7 +1518,10 @@
                                    (:region-id request)]])
               filtered   (when (= (estimate-request request)
                                   (:request prepared))
-                           (:counts prepared))]
+                           (:counts prepared))
+              selective  (statistics/filtered-selectivities candidates
+                                                            observed
+                                                            filtered)]
           {:alternatives
            (mapv
              (fn [{:keys [id anchor columns requires kind] :as candidate}]
@@ -1552,7 +1555,8 @@
                                      (statistics/estimate accepted
                                                           candidate
                                                           observed
-                                                          (get filtered id))
+                                                          (get filtered id)
+                                                          selective)
                                      (boolean (seq requires))
                                      (request-cost session)
                                      (:fetch-size profile))

@@ -185,23 +185,69 @@
                             :observed-at-ms (:observed-at-ms statistics)
                             :valid-for-ms nil})))))
 
+(defn- filter-key
+  [candidate]
+  [(set (map :id (:clauses candidate)))
+   (set (map :id (:predicates candidate)))])
+
+(defn filtered-selectivities
+  "Fractions of the relation that pass each probed independent access's
+  filters, keyed by covered clauses and predicates. A dependent access with
+  the same filters applies the fraction to its per-binding rows, assuming
+  its binding columns are independent of the filtered ones."
+  [candidates statistics filtered]
+  (let [rows (:rows statistics)]
+    (if-not (and (finite? rows) (pos? rows))
+      {}
+      (into {}
+            (keep (fn [candidate]
+                    (let [{n :rows :as probe} (get filtered (:id candidate))]
+                      (when (and (empty? (:requires candidate))
+                                 (seq (:predicates candidate))
+                                 (finite? n)
+                                 (not (neg? n)))
+                        [(filter-key candidate)
+                         (assoc probe
+                                :fraction
+                                (min 1.0 (/ (double n) (double rows))))]))))
+            candidates))))
+
 (defn estimate
   "Prefer a prepared EXPLAIN cardinality for independent filtered accesses.
-  Dependent accesses and missing/invalid preparations retain catalog estimates."
+  A dependent access with the same probed filters scales its catalog estimate
+  by their selectivity. Otherwise catalog estimates apply."
   ([accepted candidate statistics]
    (catalog-estimate accepted candidate statistics))
   ([accepted candidate statistics filtered]
-   (if (and (empty? (:requires candidate))
+   (estimate accepted candidate statistics filtered nil))
+  ([accepted candidate statistics filtered selectivities]
+   (let [scaled (when (seq (:requires candidate))
+                  (get selectivities (filter-key candidate)))
+         base   (catalog-estimate accepted candidate statistics)]
+     (cond
+       (and (empty? (:requires candidate))
             (finite? (:rows filtered))
             (not (neg? (:rows filtered))))
-     (assoc (plan/unknown-estimate false)
-            :rows (double (:rows filtered))
-            :confidence :low
-            :provenance {:kind :statistics
-                         :id "postgres-explain-filtered-cardinality-v1"
-                         :observed-at-ms (:observed-at-ms filtered)
-                         :valid-for-ms nil})
-     (catalog-estimate accepted candidate statistics))))
+       (assoc (plan/unknown-estimate false)
+              :rows (double (:rows filtered))
+              :confidence :low
+              :provenance {:kind :statistics
+                           :id "postgres-explain-filtered-cardinality-v1"
+                           :observed-at-ms (:observed-at-ms filtered)
+                           :valid-for-ms nil})
+
+       (and scaled (finite? (:rows-per-binding base)))
+       (-> base
+           (update :rows-per-binding * (:fraction scaled))
+           (assoc :provenance
+                  {:kind :statistics
+                   :id "postgres-explain-filtered-selectivity-v1"
+                   :observed-at-ms (min (:observed-at-ms scaled)
+                                        (get-in base [:provenance
+                                                      :observed-at-ms]))
+                   :valid-for-ms nil}))
+
+       :else base))))
 
 (defn with-request-cost
   "Add a low-confidence transport model without planning I/O. The observed

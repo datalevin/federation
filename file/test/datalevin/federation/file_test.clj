@@ -590,3 +590,26 @@
       (is (= (d/q q facts) (d/q q provider)))
       (is (clean?)))
     (is (zero? (:live-spools (file/statistics provider))))))
+
+(deftest acquisition-statistics-estimate-scans
+  ;; Validation already reads every mapped value, so the pinned snapshot's
+  ;; fact and distinct counts are exact planning estimates.
+  (let [provider (source (export! records))
+        steps    (fn [q & inputs]
+                   (->> (apply d/explain {:run? false} q provider inputs)
+                        :regions
+                        (mapcat :steps)
+                        (filter #(= '$s (:source %)))))
+        [scan]   (steps '[:find ?n :in $s :where [$s ?e :person/name ?n]])
+        [const]  (steps '[:find ?e :in $s :where [$s ?e :person/name "Ada"]])
+        [many]   (steps '[:find ?t :in $s :where [$s ?e :person/tag ?t]])]
+    (is (= 3.0 (get-in scan [:estimate :rows])))
+    (is (= {:kind :exact :id "file-acquisition-v1"}
+           (select-keys (get-in scan [:estimate :provenance]) [:kind :id])))
+    (is (= :high (get-in scan [:estimate :confidence])))
+    ;; Three name facts over two distinct names.
+    (is (= 1.5 (get-in const [:estimate :rows])))
+    (is (= :statistics (get-in const [:estimate :provenance :kind])))
+    ;; Tags: red, blue for Ada; red for Grace. Duplicates and nils add none.
+    (is (= 3.0 (get-in many [:estimate :rows])))
+    (is (clean?))))

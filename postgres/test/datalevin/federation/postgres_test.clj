@@ -774,6 +774,41 @@
                (statistics/estimate accepted dependent catalog filtered)))))
     (is (= 2.0 (:rows (statistics/estimate accepted candidate nil filtered))))))
 
+(deftest probed-filter-selectivity-scales-matching-dependent-lookups
+  ;; A window filter probed on the independent scan also narrows each
+  ;; dependent lookup that carries the same filters.
+  (let [range       {:id 2
+                     :kind :predicate
+                     :operator :>=
+                     :args '[[:var ?title] [:const "m"]]}
+        independent {:id "scan"
+                     :clauses patterns
+                     :bindings {}
+                     :requires []
+                     :predicates [range]}
+        dependent   (assoc independent
+                           :id "lookup"
+                           :requires [{:variable '?e}])
+        other       (assoc dependent :predicates [])
+        catalog     {:rows 1000.0 :observed-at-ms 5 :columns {}}
+        filtered    {"scan" {:rows 250.0 :observed-at-ms 3}}
+        fractions   (statistics/filtered-selectivities
+                      [independent dependent other] catalog filtered)
+        estimate    #(statistics/estimate accepted % catalog
+                                          (get filtered (:id %)) fractions)]
+    (is (= 0.25 (:fraction (first (vals fractions)))))
+    (is (= 0.25 (:rows-per-binding (estimate dependent))))
+    (is (= {:id "postgres-explain-filtered-selectivity-v1" :observed-at-ms 3}
+           (select-keys (:provenance (estimate dependent))
+                        [:id :observed-at-ms])))
+    ;; Different filters, no probe, or no catalog size: catalog estimate.
+    (is (= 1.0 (:rows-per-binding (estimate other))))
+    (is (= {} (statistics/filtered-selectivities
+                [independent] catalog {})))
+    (is (= {} (statistics/filtered-selectivities
+                [independent] (assoc catalog :rows 0.0) filtered)))
+    (is (= 250.0 (:rows (estimate independent))))))
+
 (deftest joined-filters-price-selectivity-without-duplicating-bound-keys
   (let [stats  {:rows 1000.0 :columns {"title" {:distinct 100.0}}}
         eq     {:kind :predicate

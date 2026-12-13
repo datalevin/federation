@@ -15,7 +15,7 @@
    [java.nio.file Files Path OpenOption StandardOpenOption]
    [java.nio.file.attribute FileAttribute]
    [java.security DigestInputStream MessageDigest]
-   [java.util HexFormat UUID]
+   [java.util HashMap HashSet HexFormat UUID]
    [datalevin.utl QueryKey]))
 
 (set! *warn-on-reflection* true)
@@ -287,6 +287,51 @@
   ^long [export]
   (+ 32768 (* 128 (long (:max-record-bytes export)))))
 
+(def ^:private distinct-cap
+  "Distinct values tracked per attribute during validation."
+  16384)
+
+(def ^:private distinct-chunk
+  "Distinct values charged per retained-bytes reservation."
+  1024)
+
+(defn- tracking!
+  "Reserve room for another chunk of distinct values. Statistics are
+  optional: when the budget is short, tracking stops and the counts that
+  need it are reported as capped."
+  [control tracking]
+  (try (swap! tracking update :reservations conj
+              (spi/reserve! control {:retained-bytes
+                                     (* 64 (long distinct-chunk))}))
+       true
+       (catch clojure.lang.ExceptionInfo e
+         (if (= :query-source/limit (:error (ex-data e)))
+           (do (swap! tracking assoc :stopped? true) false)
+           (throw e)))))
+
+(defn- attribute-statistics!
+  "Count one record's facts per attribute and track distinct values, up to
+  the cap, by hash. Validation projects every value anyway."
+  [control tracking ^HashMap counts ^HashMap seen attribute projected]
+  ;; The projection also carries the record's identity fact.
+  (let [facts (filterv #(= attribute (nth % 1)) projected)]
+    (.put counts attribute (+ (long (.getOrDefault counts attribute 0))
+                              (count facts)))
+    (let [^HashSet values (.computeIfAbsent seen attribute
+                                            (reify java.util.function.Function
+                                              (apply [_ _] (HashSet.))))]
+      (doseq [fact facts
+              :let [n (.size values)]]
+        (when (and (< n (long distinct-cap))
+                   (not (:stopped? @tracking))
+                   ;; The first value of each chunk reserves the chunk.
+                   (or (pos? (rem n (long distinct-chunk)))
+                       (contains? (:chunks @tracking) [attribute n])
+                       (and (tracking! control tracking)
+                            (swap! tracking update :chunks conj
+                                   [attribute n]))))
+          (.add values (hash (nth fact 2))))))))
+
 (defn- pin!
   [adapter compiled project profile request stats]
   (let [control     (:control request)
@@ -355,38 +400,63 @@
             (finally (close-input!)))))
       ;; Validate all records before publishing the view, including rows
       ;; that a selective query or LIMIT would never reach. One record
-      ;; lives at a time.
-      (with-open [input (path-input (.toFile ^Path @path))]
-        (let [close-input! (close-once input)
-              registration (spi/register-cancel! control
-                                                 (fn [_] (close-input!)))]
-          (try (let [reader  ((:reader adapter)
-                               input
-                               export
-                               #(spi/check-active! control)
-                               (fn [_]))
-                     _       (ensure! (= (or (:metadata reader) {})
-                                         (select-keys export
-                                                      (keys (:manifest-fields
-                                                              adapter))))
-                                      :acquisition)
-                     records (loop [ordinal 1]
-                               (spi/check-active! control)
-                               (if-let [row ((:read! reader))]
-                                 (do (doseq [attribute (keys (get-in
-                                                               compiled
-                                                               [:accepted
-                                                                :attributes]))]
-                                       (spi/check-active! control)
-                                       (project token ordinal row attribute))
-                                     (recur (inc ordinal)))
-                                 (dec ordinal)))]
-                 (when-not (= records (:records export))
-                   (format/fail! :query-source/incomplete :acquisition))
-                 (swap! stats update :validated-records + records))
-               (finally (spi/unregister-cancel! registration)))))
-      (spi/check-active! control)
-      {:path @path :reservation reservation}
+      ;; lives at a time. Planning statistics come from the same pass.
+      (let [attributes (keys (get-in compiled [:accepted :attributes]))
+            counts     (HashMap.)
+            seen       (HashMap.)
+            tracking   (atom {:reservations [] :chunks #{}})
+            validating (System/nanoTime)]
+        (try
+          (with-open [input (path-input (.toFile ^Path @path))]
+            (let [close-input! (close-once input)
+                  registration (spi/register-cancel! control
+                                                     (fn [_] (close-input!)))]
+              (try (let [reader  ((:reader adapter)
+                                   input
+                                   export
+                                   #(spi/check-active! control)
+                                   (fn [_]))
+                         fields  (keys (:manifest-fields adapter))
+                         _       (ensure! (= (or (:metadata reader) {})
+                                             (select-keys export fields))
+                                          :acquisition)
+                         records (loop [ordinal 1]
+                                   (spi/check-active! control)
+                                   (if-let [row ((:read! reader))]
+                                     (do (doseq [attribute attributes]
+                                           (spi/check-active! control)
+                                           (attribute-statistics!
+                                             control tracking counts seen
+                                             attribute
+                                             (project token ordinal row
+                                                      attribute)))
+                                         (recur (inc ordinal)))
+                                     (dec ordinal)))]
+                     (when-not (= records (:records export))
+                       (format/fail! :query-source/incomplete :acquisition))
+                     (swap! stats update :validated-records + records))
+                   (finally (spi/unregister-cancel! registration)))))
+          (spi/check-active! control)
+          {:path @path
+           :reservation reservation
+           :statistics
+           {:records (:records export)
+            :scan-ns (- (System/nanoTime) validating)
+            :observed-at-ms (System/currentTimeMillis)
+            :attributes
+            (into {}
+                  (map (fn [attribute]
+                         (let [values (.get seen attribute)
+                             d      (if values
+                                      (long (.size ^HashSet values))
+                                      0)]
+                           [attribute
+                            {:facts (long (.getOrDefault counts attribute 0))
+                             :distinct d
+                             :capped? (or (:stopped? @tracking)
+                                          (>= d (long distinct-cap)))}])))
+                  attributes)}}
+          (finally (run! spi/release! (:reservations @tracking)))))
       (catch Throwable e
         (swap! stats update :failures inc)
         (try (cleanup! [(fn [] (when @path (Files/deleteIfExists ^Path @path)))
@@ -639,8 +709,50 @@
           :provenance
           {:kind :unknown :id nil :observed-at-ms nil :valid-for-ms nil}}))
 
+(defn- scan-estimate
+  "Rows one scan of `clause` returns, from the statistics of this session's
+  pinned snapshot: exact for an enumeration, facts per distinct value for a
+  constant value."
+  [statistics clause]
+  (let [[_ attribute-term value-term] (:terms clause)
+        {:keys [facts distinct capped?]}
+        (get-in statistics [:attributes (second attribute-term)])]
+    (if (nil? facts)
+      (unknown-estimate)
+      (let [constant? (= :const (first value-term))]
+        (merge (unknown-estimate)
+               {:rows (double (if constant?
+                                (/ (double facts) (max 1 (long distinct)))
+                                facts))
+                :run-ns (:scan-ns statistics)
+                :requests-per-open 0
+                :confidence (if (and constant? capped?) :medium :high)
+                :provenance {:kind (if constant? :statistics :exact)
+                             :id "file-acquisition-v1"
+                             :observed-at-ms (:observed-at-ms statistics)
+                             :valid-for-ms nil}})))))
+
 (defrecord ExportSource [descriptor adapter compiled project profile claimed
                          stats]
+  spi/IQuerySourceEstimation
+  (-estimation-info [this session request]
+    ;; A pinned file has exact counts already and needs no probes. Its scan
+    ;; is one local pass, priced by the validation pass that read it.
+    (locking (:state session)
+      (ensure! (and (identical? this (:owner session))
+                    (= descriptor (:source-descriptor request)))
+               :planning)
+      (let [statistics (:statistics @(:state session))
+            rows       (keep #(when (= :pattern (:kind %))
+                                (:rows (scan-estimate statistics %)))
+                             (:clauses request))]
+        {:rows (when (seq rows) (reduce min rows))
+         :relation-rows (some-> (:records statistics) double)
+         :batch-rows 4096
+         :request-ns (:scan-ns statistics)
+         :probe-requests 0
+         :estimated-ns 0})))
+  (-prepare-estimates [_ _ _ _] nil)
   spi/IQuerySource
   (-source-info [_] descriptor)
   (-open-session [this request]
@@ -687,7 +799,8 @@
                                     project
                                     request
                                     info
-                                    (atom {:plans {} :cursors #{}})
+                                    (atom {:plans {} :cursors #{}
+                                           :statistics (:statistics @pinned)})
                                     (atom [metadata (:reservation @pinned)])
                                     (:path @pinned)
                                     (atom nil)
@@ -759,7 +872,8 @@
                        :constraints {:max-binding-rows 256
                                      :max-binding-bytes 262144
                                      :max-request-binding-rows 256}
-                       :estimate (unknown-estimate)
+                       :estimate (scan-estimate (:statistics @state)
+                                                clause)
                        :explain {:label (:scan-label adapter)}})
                     (catch Throwable e (spi/release! reservation) (throw e)))))
            (filter #(= :pattern (:kind %)) (:clauses request)))}))))
