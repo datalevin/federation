@@ -4,6 +4,7 @@
    [datalevin.core :as d]
    [datalevin.federation.entity-ref :as ref]
    [datalevin.federation.tmd :as tmd]
+   [datalevin.federation.tmd.snapshot :as snapshot]
    [tech.v3.dataset :as ds]
    [tech.v3.datatype :as dtype])
   (:import
@@ -601,3 +602,76 @@
                 nil
                 (catch clojure.lang.ExceptionInfo e (:error (ex-data e))))))
     (is (= 400 (count (d/q q provider))))))
+
+(deftest index-builds-charge-incrementally-and-publish-on-success
+  (let [accepted (tmd/accept-mapping
+                   (assoc definition
+                          :attributes
+                          {:person/tag {:column :tag :type :string}}))
+        data     (snapshot/capture!
+                   (ds/->dataset {:id (long-array (range 200))
+                                  :tag (mapv #(str "tag-" %)
+                                             (range 200))})
+                   accepted)
+        index!   (:index! data)
+        fail!    (fn [_] (throw (ex-info "over budget"
+                                         {:error :query-source/limit
+                                          :phase :open})))
+        charges  (atom [])
+        charge!  (fn [bytes] (swap! charges conj bytes) :token)]
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (index! :person/tag (fn []) fail!)))
+    (let [index (index! :person/tag (fn []) charge!)]
+      (is (= (:bytes index) (reduce + @charges))
+          "incremental charges sum to the index estimate")
+      (is (identical? index (index! :person/tag (fn []) fail!)))
+      (is (= (:bytes index) (reduce + @charges))
+          "a cached index is not charged again to build"))))
+
+(deftest index-builds-respect-the-retained-bytes-budget
+  ;; A secondary index larger than the budget is charged while it
+  ;; builds and never published: a selective constant query falls back
+  ;; to a scan instead of failing, and a later query with room builds
+  ;; and uses the index.
+  (let [n        20000
+        provider (source (ds/->dataset {:id (long-array (range n))
+                                        :tag (mapv #(str "tag-" %)
+                                                   (range n))})
+                         (assoc definition
+                                :attributes
+                                {:person/tag {:column :tag
+                                              :type :string}}))
+        q        '{:find [?id]
+                   :in [$s]
+                   :where [[$s ?e :person/tag "tag-42"]
+                           [$s ?e :person/id ?id]]}
+        tight    (assoc q :query-source
+                        {:limits {:retained-bytes 2097152}})
+        roomy    (assoc q :query-source
+                        {:limits {:retained-bytes 67108864}})
+        read-rows (fn [query]
+                    (reduce +
+                            (map #(get-in % [:metrics :read-rows])
+                                 (:cursors (d/explain {:run? true}
+                                                      query
+                                                      provider)))))]
+    (is (= #{[42]} (set (d/q tight provider))))
+    (is (= n (read-rows tight)) "the tight query scans instead of failing")
+    (let [conn      (d/create-conn nil
+                              {:pick/tag {:db/valueType :db.type/string}}
+                              {:kv-opts {:inmemory? true}})
+          dependent '{:find [?id]
+                      :in [$ $s]
+                      :where [[?p :pick/tag ?tag]
+                              [$s ?e :person/tag ?tag]
+                              [$s ?e :person/id ?id]]
+                      :query-source {:limits
+                                     {:retained-bytes 2097152}}}]
+      (try (d/transact! conn [{:pick/tag "tag-42"}])
+           (is (= [:query-source/limit :open]
+                  (error-kind #(d/q dependent @conn provider))))
+           (finally (d/close conn))))
+    (is (= #{[42]} (set (d/q tight provider)))
+        "the aborted builds cached nothing to fail on again")
+    (is (= #{[42]} (set (d/q roomy provider))))
+    (is (= 1 (read-rows roomy)) "with room the index is built and used")))

@@ -537,7 +537,7 @@
     (let [[before _] (swap-vals! state (constantly {:closed? true}))]
       (when-not (:closed? before)
         (reset! project nil)
-        (spi/release! reservation)
+        (run! spi/release! reservation)
         (on-close)))
     nil))
 
@@ -577,19 +577,43 @@
                             (get-in request [:limits :binding-bytes])))
                 (fail! :query-source/limit :open)))
           (ensure! (not (contains? open :bindings)) :open))
-        (let [data  @pinned
-              index (when (= :index-lookup (:kind plan))
-                      ((:index! data)
-                        (:attribute (first (filter #(= (:anchor plan) (:id %))
-                                                   (:clauses plan))))
-                        #(active! state control)))
-              token (spi/reserve! control
-                                  {:retained-bytes
-                                   (+ 4096
-                                      (* 2 (:ref-bytes data))
-                                      (:bytes index 0)
-                                      (* 3 (value/value-charge inputs)))})]
-          (try (let [tasks  (tasks data plan inputs (:rows-of index))
+        (let [data   @pinned
+              tokens (atom [])
+              charge! (fn [bytes]
+                        (swap! tokens conj
+                               (spi/reserve! control
+                                             {:retained-bytes bytes})))
+              built  (when (= :index-lookup (:kind plan))
+                       (try ((:index! data)
+                             (:attribute (first (filter #(= (:anchor plan)
+                                                            (:id %))
+                                                        (:clauses plan))))
+                             #(active! state control)
+                             charge!)
+                            (catch Throwable e
+                              (run! spi/release! @tokens)
+                              (reset! tokens [])
+                              (if (and (empty? requires)
+                                       (= :query-source/limit
+                                          (:error (ex-data e))))
+                                ::scan
+                                (throw e)))))
+              index  (when (map? built) built)
+              token  (spi/reserve! control
+                                   {:retained-bytes
+                                    (+ 4096
+                                       (* 2 (:ref-bytes data))
+                                       (if (seq @tokens)
+                                         0
+                                         (:bytes index 0))
+                                       (* 3 (value/value-charge inputs)))})
+              tokens (conj @tokens token)]
+          (try (let [tasks  (tasks data
+                                   (if (= ::scan built)
+                                     (assoc plan
+                                            :kind :attribute-enumeration)
+                                     plan)
+                                   inputs (:rows-of index))
                      cursor (->Cursor control
                                       (atom (row-projector
                                               data
@@ -612,11 +636,11 @@
                                              :read-bytes nil
                                              :external-requests 0
                                              :elapsed-ns 0})
-                                      token
+                                      tokens
                                       #(swap! state dissoc :cursor))]
                  (swap! state assoc :cursor cursor)
                  cursor)
-               (catch Throwable e (spi/release! token) (throw e)))))))
+               (catch Throwable e (run! spi/release! tokens) (throw e)))))))
   (-cancel-session! [_ _] (swap! state assoc :cancelled? true) nil)
   (-close-session! [_]
     (let [[before _] (swap-vals! state (constantly {:closed? true}))]

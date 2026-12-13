@@ -92,14 +92,29 @@
 (defn- build-index
   "Rows by value for one column: {:rows-of (fn [v] IntArrayList-or-nil)
   :bytes n}, the lists in ascending row order.
-  Checks cancellation every 4096 rows."
-  [read type n check!]
+  Checks cancellation every 4096 rows and charges the growing estimate
+  through charge! (delta bytes), which may throw to abort the build;
+  the caller retains nothing when it does."
+  [read type n check! charge!]
   (let [long? (= :long type)
         ^LongObjectHashMap longs (when long? (LongObjectHashMap.))
         ^QueryKey$KeyMap values (when-not long? (QueryKey$KeyMap.))
-        key-bytes (volatile! 0)]
+        key-bytes (volatile! 0)
+        charged   (volatile! 0)
+        charge-to! (fn [rows]
+                     (let [target (+ 256 (* 4 (long rows))
+                                     (* 80 (if long?
+                                             (.size longs)
+                                             (.size values)))
+                                     (long @key-bytes))
+                           delta  (- target @charged)]
+                       (when (pos? delta)
+                         (charge! delta)
+                         (vreset! charged target))))]
     (dotimes [row n]
-      (when (zero? (bit-and row 4095)) (check!))
+      (when (zero? (bit-and row 4095))
+        (check!)
+        (charge-to! row))
       (when-some [v (read row nil)]
         (let [^IntArrayList rows
               (if long?
@@ -115,6 +130,7 @@
           (.add rows (int row)))))
     (let [lists (if long? (.values longs) (.values values))]
       (doseq [^IntArrayList l lists] (.trimToSize l))
+      (charge-to! n)
       {:rows-of
        (if long? (fn [v] (.get longs (long v))) (fn [v] (.get values v)))
 
@@ -145,14 +161,15 @@
 
           make-ref (ref/reference-constructor (:type identity))
           ;; Value indexes are built on first use, one at a time per
-          ;; column.
+          ;; column, and published only once build-index returns: a
+          ;; charge! abort leaves nothing cached.
           indexes (atom {})
           locks (into {}
                       (keep (fn [[attribute body]]
                               (when (indexable-types (:type body))
                                 [attribute (Object.)])))
                       attributes)
-          index! (fn [attribute check!]
+          index! (fn [attribute check! charge!]
                    (or (get @indexes attribute)
                        (locking (locks attribute)
                          (or (get @indexes attribute)
@@ -160,7 +177,8 @@
                                                       (get-in attributes
                                                               [attribute :type])
                                                       n
-                                                      check!)]
+                                                      check!
+                                                      charge!)]
                                (swap! indexes assoc attribute index)
                                index)))))
           checked-ref (fn [key]
