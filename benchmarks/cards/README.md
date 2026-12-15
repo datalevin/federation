@@ -129,6 +129,10 @@ that completed matched the oracle. "Raised" means the task passed only with
 | c13 only, after fix 11 | `m1` (4.8 s), `m6` (5.7 s) | `m24` (18 s) | none |
 | `m24`, after fix 12 | c7 (51 s), c10 (2.4 s), c11 (6.5 s), c13 (13 s), p2a (46 s) | none | b-a1 |
 | b-a1 only, after the union fix | none | `m6` (90–117 s) | `m24` (9.1 GB of 8 GiB) |
+| b-a1 only, after fix 13 | none | `m6` (18 s), `m24` (75 s), both forms | none |
+| c9 only, after fix 14 | `m1` (6 s) | `m6` (35 s), `m24` (100 s) | none |
+| c9 only, with pricing and without per-row reflection | `m1` (4 s) | `m6` (19 s), `m24` (72 s) | none |
+| c9 only, body run once in PostgreSQL | `m1` (0.35 s), `m6` (0.7 s), `m24` (2.0 s) | none | none |
 
 Findings for the engine:
 
@@ -147,9 +151,10 @@ Findings for the engine:
 3. **Native joins (fixed for c13, 11).** c13 (`txn-place` with
    `customer-home`) retained 10 GiB already at m1. c9, after expansion,
    retains 10 GiB on the native side.
-4. **Negation.** An external `not` may hold only patterns and allowlisted
-   predicates: a rule call (c9) or a nested `not` inside it is
-   unsupported. B-A1 avoids this with a positive rule.
+4. **Negation (rule calls fixed, 14).** An external `not` may hold only
+   patterns and allowlisted predicates: a nested `not` inside it is
+   unsupported. A rule call inside it is now inlined first (14). B-A1
+   avoids this with a positive rule.
 5. **Functions.** `if` and `str` are rejected while planning; `identity`
    and `ground` are accepted.
 6. **Seq clauses (fixed).** A `not` clause built as a seq, not a list,
@@ -219,3 +224,34 @@ Findings for the engine:
    key, and fragment planning declined it. That sent the whole union to the
    general path, which held over 16 GB at m24. Such a branch now runs as one
    whole relational query on the same session.
+14. **Anti-joins through a native bridge (c9).** c9's `not` calls
+   `txn-card`, which joins window transactions to cards through native user
+   codes. Rule calls inside `not` were never inlined (the rewrite's `not`
+   case could not match), so the rules form was rejected while planning.
+   In the expanded form, the negation's native code reads ran before any
+   key was bound: every card joined every code, 10.8 GB at m1. Native reads
+   in a negation now wait for keys, and those leading to a provider's key
+   run right after the lookups that bind theirs: card, then its user's
+   code, then the transactions of that user. c9 now passes m1 with default
+   limits; m6 and m24 need raised limits and take 35 s and 100 s, against
+   2 s for SQL: each card reads every window transaction of its user.
+   The body reads transactions by user, 256 users a request, and
+   `bank.transactions` has no `user_id` index, so each request scans the
+   window. PostgreSQL statistics now record the columns that lead an index,
+   a lookup by others is charged a scan per request, a large relation's
+   filters are always probed, and native reads are priced, so plans can
+   compare these. Reading 869k window rows through the engine takes 14 s,
+   against 1.7 s in `psql`: per-row work in the adapter and core (charging,
+   copies, decoding), after removing per-row reflection in
+   `plan/read-row`. A body run once, seeded by the window bounds alone, was
+   tried and removed: it materialized every window match at once (failing
+   m24 at 8.6 GB) and was slower at m6 (26.5 s against 21 s). It pays only
+   when PostgreSQL computes the body, which it now does: a query whose
+   `where` holds one `not`, with no aggregates, runs as two queries on the
+   same sessions. The body runs once as a fragment (native codes, then one
+   SQL join of window transactions and cards) and returns the card keys it
+   reaches. The rest of the query runs as one relational query. Rows whose
+   keys the body returned are dropped. The window bounds are the same in
+   both, so they need no join. c9 now passes every window with default
+   limits: 0.35 s, 0.7 s and 2.0 s warm, against 0.05 s, 0.35 s and 1.3 s
+   for SQL.

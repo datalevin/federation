@@ -777,6 +777,20 @@
            :deferred? (.getBoolean r 2)
            :validated? (.getBoolean r 3)}))
 
+      ;; Columns that lead a valid index, so a lookup by them need not scan.
+      ;; A view has no indexes of its own: unknown, not none.
+      leading
+      (when (and statistics-columns (#{"r" "p" "m"} (:kind info)))
+        (set (query!
+               context
+               :discovery
+               (str "SELECT a.attname FROM pg_catalog.pg_index i "
+                    "JOIN pg_catalog.pg_attribute a ON a.attrelid=i.indrelid "
+                    "AND a.attnum=i.indkey[0] "
+                    "WHERE i.indrelid=?::oid AND i.indisvalid")
+               [(:oid info)]
+               (fn [^ResultSet r] (.getString r 1)))))
+
       security (when (or (:row-security? info) (#{"v" "m"} (:kind info)))
                  (security! context (:oid info)))]
      (cond-> (assoc (dissoc info ::rows)
@@ -794,6 +808,7 @@
                                       (when (statistics-set column)
                                         [column stats])))
                               columns)
+               :leading-columns leading
                :observed-at-ms (System/currentTimeMillis)})
        (or (:row-security? info) (#{"v" "m"} (:kind info))) (assoc :security
                                                                    security)

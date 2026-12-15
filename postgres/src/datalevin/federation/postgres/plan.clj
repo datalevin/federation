@@ -906,7 +906,7 @@
                             (when (or (= x OffsetDateTime/MAX)
                                       (= x OffsetDateTime/MIN))
                               (jdbc/fail! :query-source/invalid :values))
-                            (some-> x
+                            (some-> ^OffsetDateTime x
                                     .toInstant)))]
     (when-not (.wasNull rs) x)))
 
@@ -940,7 +940,8 @@
   ([accepted projection rs] (read-row accepted projection rs 0))
   ([accepted {:keys [columns presence-columns snapshot? max-row-bytes]}
     ^ResultSet rs offset]
-   (when (.getBoolean rs (inc offset)) (jdbc/fail! :query-source/limit :decode))
+   (when (.getBoolean rs (int (inc (long offset))))
+     (jdbc/fail! :query-source/limit :decode))
    (if snapshot?
      (let [[row sizes]
            (reduce
@@ -957,7 +958,7 @@
              [{} {}]
              (map-indexed vector columns))]
        (with-meta row {::sizes sizes ::max-row-bytes max-row-bytes}))
-     (do (when (.getBoolean rs (+ offset 2))
+     (do (when (.getBoolean rs (int (+ (long offset) 2)))
            (jdbc/fail! :query-source/invalid :values))
          (into {}
                (map-indexed (fn [i column]

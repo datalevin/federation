@@ -701,12 +701,17 @@
                            (not [$p ?e :order/amount _])]}
         native   (d/empty-db)
         provider (source)
-        ;; A native database the query reads keeps the core plan.
-        reads    (update q :where conj '[?e :order/id ?id])]
+        ;; A native database the query reads keeps it from delegating
+        ;; whole: its part outside the negation joins the native read.
+        reads    (update q :where conj '[?e :order/id ?id])
+        policies #(set (map :policy
+                            (:regions (d/explain {:run? false} % native
+                                                 provider))))]
     (is (= #{[2]} (set (d/q q native provider)) (set (d/q q native (eager)))))
-    (is (relational-plan? (d/explain {:run? false} q native provider)))
-    (is (not (relational-plan?
-               (d/explain {:run? false} reads native provider))))))
+    (is (= #{:relational-v1} (policies q)))
+    (is (contains? (policies reads) :relational-fragment-v1))
+    (is (= (set (d/q reads native (eager)))
+           (set (d/q reads native provider))))))
 
 (deftest delegated-aggregates-enforce-output-row-and-input-conversion-limits
   (sql!
@@ -6365,6 +6370,148 @@
         (is (= (frequencies (map second expected))
                (into {} (apply d/q (assoc q :find '[?c (count ?n)]) args)))))
       (is (zero? (:live-sessions (pg/statistics provider))))
+      (finally (d/close conn) (u/delete-files path)))))
+
+(deftest negations-read-native-keys-before-their-provider-lookups
+  ;; Cards without a transaction, through native user codes. Inside the
+  ;; negation, each card's user is resolved natively before transactions
+  ;; are read by user, rather than read by card index once per card, or
+  ;; native codes joined to every card. A second negation keeps the query
+  ;; from running as an anti-join in PostgreSQL.
+  (sql! (str "CREATE TABLE " (table "cards")
+             " (id bigint PRIMARY KEY, raw text, idx bigint)"))
+  (sql! (str "INSERT INTO " (table "cards")
+             " SELECT i, 'r' || (i % 20), i % 3 FROM generate_series(1,60) i"))
+  (sql! (str "CREATE TABLE " (table "txn")
+             " (id bigint PRIMARY KEY, uid bigint, idx bigint)"))
+  (sql! (str "INSERT INTO " (table "txn")
+             " SELECT i, i % 10, i % 2 FROM generate_series(1,300) i"))
+  (let [path     (u/tmp-dir (str "federation-postgres-unused-" (random-uuid)))
+        conn     (d/get-conn path
+                             {:code/long {:db/valueType :db.type/long}
+                              :code/raw {:db/valueType :db.type/string}}
+                             {:background-sampling? false})
+        cards    (pg/source (accept-relation "cards"
+                                             {:card/raw "raw"
+                                              :card/idx "idx"}
+                                             {:relation-id :test/cards})
+                            *profile*)
+        txns     (pg/source (accept-relation "txn"
+                                             {:txn/uid "uid"
+                                              :txn/idx "idx"}
+                                             {:relation-id :test/txn})
+                            *profile*)
+        q        '[:find ?raw ?i
+                   :in $ $cards $txn
+                   :where [$cards ?k :card/raw ?raw] [$cards ?k :card/idx ?i]
+                   (not [$txn ?t :txn/uid ?pos] [$txn ?t :txn/idx ?i2]
+                        [?u :code/long ?pos] [?u :code/raw ?raw2]
+                        [$cards ?k :card/raw ?raw2]
+                        [$cards ?k :card/idx ?i2])
+                   (not [$cards ?k :card/raw "none"])]
+        ;; User u is code r(u); transactions use users 0-9 and indexes 0-1.
+        used     (set (for [i (range 1 301)] [(str "r" (mod i 10)) (mod i 2)]))
+        expected (set (remove used (for [i (range 1 61)]
+                                     [(str "r" (mod i 20)) (mod i 3)])))]
+    (try
+      (d/transact! conn (vec (for [i (range 20)]
+                               {:code/long i :code/raw (str "r" i)})))
+      (is (seq expected))
+      (is (= expected (set (d/q q (d/db conn) cards txns))))
+      (let [steps (mapcat :steps
+                          (:regions (d/explain {:run? true} q (d/db conn)
+                                               cards txns)))]
+        (is (= [['?pos]]
+               (map :requires (filter #(= '$txn (:source %)) steps)))))
+      (is (zero? (:live-sessions (pg/statistics cards))))
+      (finally (d/close conn) (u/delete-files path)))))
+
+(deftest negations-filtered-by-scalar-inputs
+  ;; Cards without a transaction in a window. The negation shares the card
+  ;; and the window bounds with its parent; the bounds are single-valued
+  ;; inputs that only its predicates use.
+  (sql! (str "CREATE TABLE " (table "cards")
+             " (id bigint PRIMARY KEY, raw text, idx bigint)"))
+  (sql! (str "INSERT INTO " (table "cards")
+             " SELECT i, 'r' || (i % 20), i % 3 FROM generate_series(1,60) i"))
+  (sql! (str "CREATE TABLE " (table "txn")
+             " (id bigint PRIMARY KEY, uid bigint, idx bigint, ts bigint)"))
+  (sql! (str "INSERT INTO " (table "txn")
+             " SELECT i, i % 10, i % 2, i FROM generate_series(1,300) i"))
+  (let [path  (u/tmp-dir (str "federation-postgres-window-" (random-uuid)))
+        conn  (d/get-conn path
+                          {:code/long {:db/valueType :db.type/long}
+                           :code/raw {:db/valueType :db.type/string}}
+                          {:background-sampling? false})
+        cards (pg/source (accept-relation "cards"
+                                          {:card/raw "raw"
+                                           :card/idx "idx"}
+                                          {:relation-id :test/cards})
+                         *profile*)
+        txns  (pg/source (accept-relation "txn"
+                                          {:txn/uid "uid"
+                                           :txn/idx "idx"
+                                           :txn/ts "ts"}
+                                          {:relation-id :test/txn})
+                         *profile*)
+        body  '[[$txn ?t :txn/uid ?pos] [$txn ?t :txn/idx ?i2]
+                [$txn ?t :txn/ts ?ts] [(>= ?ts ?lo)] [(< ?ts ?hi)]
+                [?u :code/long ?pos] [?u :code/raw ?raw2]
+                [$cards ?k :card/raw ?raw2]
+                [$cards ?k :card/idx ?i2]]
+        q     {:find  '[?raw ?i]
+               :in    '[$ $cards $txn ?lo ?hi]
+               :where (into '[[$cards ?k :card/raw ?raw]
+                              [$cards ?k :card/idx ?i]]
+                            [(apply list 'not body)])}
+        ;; Transaction i has user i mod 10, index i mod 2 and time i.
+        expected
+        (fn [lo hi]
+          (let [used (set (for [i (range lo hi) :when (<= 1 i 300)]
+                            [(str "r" (mod i 10)) (mod i 2)]))]
+            (set (remove used (for [i (range 1 61)]
+                                [(str "r" (mod i 20)) (mod i 3)])))))]
+    (try
+      (d/transact! conn (vec (for [i (range 20)]
+                               {:code/long i :code/raw (str "r" i)})))
+      (doseq [[lo hi] [[1 301] [10 14] [50 50] [0 1] [295 400]]]
+        (is (= (expected lo hi)
+               (set (d/q q (d/db conn) cards txns lo hi)))
+            (pr-str [lo hi])))
+      (let [args [(d/db conn) cards txns 10 14]
+            n    (count (expected 10 14))]
+        ;; The body runs once in PostgreSQL, natives as its prefix; the
+        ;; rest is one relational query; both on the same sessions.
+        (doseq [run? [false true]]
+          (is (= [:relational-fragment-v1 :relational-v1]
+                 (filterv #{:relational-fragment-v1 :relational-v1}
+                          (map :policy
+                               (:regions (apply d/explain {:run? run?} q
+                                                args)))))))
+        ;; Rows repeat across cards before projection; each result counts
+        ;; once.
+        (is (= n (count (apply d/q (assoc q :query-source
+                                          {:limits {:result-rows n}})
+                               args))))
+        (is (= :query-source/limit
+               (category #(apply d/q
+                                 (assoc q :query-source
+                                        {:limits {:result-rows (dec n)}})
+                                 args))))
+        ;; not-join names its join variables.
+        (is (= (expected 10 14)
+               (set (apply d/q
+                           (assoc q :where
+                                  (into (pop (:where q))
+                                        [(apply list 'not-join '[?k] body)]))
+                           args))))
+        ;; A second negation keeps the ordinary plan, with the same rows.
+        (is (= (set (remove #(= "r3" (first %)) (expected 10 14)))
+               (set (apply d/q
+                           (update q :where conj
+                                   '(not [$cards ?k :card/raw "r3"]))
+                           args)))))
+      (is (zero? (:live-sessions (pg/statistics cards))))
       (finally (d/close conn) (u/delete-files path)))))
 
 (deftest fragment-rows-stream-when-they-name-their-native-group

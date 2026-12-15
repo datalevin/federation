@@ -1556,15 +1556,17 @@
                          {:replay :identical :ordering [] :blocking-state :none}
 
                          :constraints plan/constraints
-                         :estimate (statistics/with-request-cost
-                                     (statistics/estimate accepted
-                                                          candidate
-                                                          observed
-                                                          (get filtered id)
-                                                          selective)
-                                     (boolean (seq requires))
-                                     (request-cost session)
-                                     (:fetch-size profile))
+                         :estimate (statistics/with-scan-cost
+                                     (statistics/with-request-cost
+                                       (statistics/estimate accepted
+                                                            candidate
+                                                            observed
+                                                            (get filtered id)
+                                                            selective)
+                                       (boolean (seq requires))
+                                       (request-cost session)
+                                       (:fetch-size profile))
+                                     accepted candidate observed selective)
                          :explain {:label "PostgreSQL table access"}})
                       (catch Throwable e (spi/release! token) (throw e)))))
              candidates)})))))

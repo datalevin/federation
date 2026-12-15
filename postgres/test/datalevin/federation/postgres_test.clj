@@ -860,6 +860,48 @@
                                          1000
                                          128)))))
 
+(deftest lookups-by-unindexed-columns-pay-a-scan-per-request
+  ;; Each request of a lookup that no index leads reads the rows its
+  ;; filters leave, through an index on a filtered column, else the table.
+  (let [clauses  (conj patterns
+                       {:id 2
+                        :kind :pattern
+                        :terms '[[:var ?e] [:const :order/amount]
+                                 [:var ?amount]]})
+        range    {:id 3
+                  :kind :predicate
+                  :operator :>=
+                  :args '[[:var ?amount] [:const 10M]]}
+        scan     {:id "scan" :clauses clauses :bindings {} :requires []
+                  :predicates [range]}
+        by-title (assoc scan :id "title" :requires [{:variable '?title}])
+        by-id    (assoc scan :id "id" :requires [{:variable '?e}])
+        stats    #(assoc {:rows 1000.0 :observed-at-ms 5 :columns {}}
+                         :leading-columns %)
+        probed   (statistics/filtered-selectivities
+                   [scan] (stats #{"id"}) {"scan" {:rows 250.0
+                                                   :observed-at-ms 3}})
+        base     (assoc (plan/unknown-estimate true)
+                        :rows-per-binding 2.0 :startup-ns 3000.0
+                        :per-binding-ns 15.0)
+        startup  #(:startup-ns (statistics/with-scan-cost
+                                 base accepted %1 (stats %2) %3))]
+    (is (= 0.25 (:fraction (first (vals probed)))))
+    ;; No index on title: the whole table, at 1 microsecond a row.
+    (is (= 1003000.0 (startup by-title #{"id"} probed)))
+    ;; An index on the filtered column reads only what the filter leaves.
+    (is (= 253000.0 (startup by-title #{"id" "amount"} probed)))
+    ;; Without a probe, the filtered rows are unknown: the whole table.
+    (is (= 1003000.0 (startup by-title #{"id" "amount"} {})))
+    ;; Indexed keys, unknown indexes, or an independent scan: no change.
+    (is (= 3000.0 (startup by-title #{"title"} probed)))
+    (is (= 3000.0 (startup by-id #{"id"} probed)))
+    (is (= 3000.0 (startup by-title nil probed)))
+    (is (= 3000.0 (startup scan #{"id"} probed)))
+    (is (= (plan/unknown-estimate true)
+           (statistics/with-scan-cost (plan/unknown-estimate true) accepted
+                                      by-title (stats #{"id"}) probed)))))
+
 (deftest
   acquired-reference-domains-refine-sampled-fanout-without-proving-completeness
   (let [target    accepted

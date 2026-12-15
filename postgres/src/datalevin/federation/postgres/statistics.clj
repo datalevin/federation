@@ -279,3 +279,54 @@
                     :request-ns request-ns
                     :fetch-rows fetch-size})))
       estimate)))
+
+(def ^:private scan-row-ns
+  "Advisory backend time to read one row that no index leads a request to."
+  1000.0)
+
+(defn with-scan-cost
+  "Add, to each open of a dependent access whose binding columns lead no
+  index, the rows PostgreSQL reads to find their matches: those its filters
+  leave when a filtered column leads an index and their probed selectivity
+  is known, else the whole relation. Unknown indexes add nothing."
+  [estimate accepted candidate statistics selectivities]
+  (let [indexed (:leading-columns statistics)
+        rows    (:rows statistics)
+        bound   (set (map :variable (:requires candidate)))
+        clauses (:clauses candidate)
+        columns (fn [[tag :as term] at]
+                  (when (= :var tag)
+                    (some (fn [{:keys [terms]}]
+                            (when (= term (nth terms at))
+                              (if (zero? (long at))
+                                (pm/key-columns accepted)
+                                (pm/attribute-columns
+                                  accepted (second (second terms))))))
+                          clauses)))
+        keyed   (into #{}
+                      (mapcat (fn [{:keys [terms]}]
+                                (concat
+                                  (when (contains? bound
+                                                   (second (first terms)))
+                                    (columns (first terms) 0))
+                                  (when (contains? bound
+                                                   (second (nth terms 2)))
+                                    (columns (nth terms 2) 2)))))
+                      clauses)
+        filters (into #{}
+                      (comp (mapcat :args)
+                            (mapcat #(columns % 2)))
+                      (:predicates candidate))]
+    (if-not (and (seq bound)
+                 (set? indexed)
+                 (seq keyed)
+                 (not-any? indexed keyed)
+                 (finite? rows)
+                 (finite? (:startup-ns estimate)))
+      estimate
+      (let [fraction (when (some indexed filters)
+                       (:fraction (get selectivities (filter-key candidate))))
+            scanned  (* (double rows) (double (or fraction 1.0)))]
+        (update estimate :startup-ns
+                #(min Double/MAX_VALUE
+                      (+ (double %) (* scanned scan-row-ns))))))))
