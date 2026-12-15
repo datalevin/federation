@@ -36,10 +36,16 @@
   (let [types (mapv #(pm/storage-type (get-in accepted
                                               [:requirements :columns %]))
                     columns)]
-    (require! (every? #{"int2" "int4" "int8" "bool" "uuid" "text" "varchar"
-                        "bytea" "numeric" "timestamptz" "date" "timestamp"}
-                      types))
-    {:sql
+    ;; A double column is only projected: SQL equality, DISTINCT and
+    ;; grouping merge NaNs and both zeros, which native equality keeps
+    ;; apart, so the statement admits no comparison of it (see keyed?).
+    (require! (or (every? #{"int2" "int4" "int8" "bool" "uuid" "text"
+                            "varchar" "bytea" "numeric" "timestamptz" "date"
+                            "timestamp"}
+                          types)
+                  (= ["float8"] types)))
+    {:floating? (= ["float8"] types)
+     :sql
      (mapv #(text-column (str alias "." (jdbc/identifier %1)) %2) columns types)
 
      :raw-sql (mapv #(str alias "." (jdbc/identifier %)) columns)
@@ -864,19 +870,31 @@
                (fn [state [term expr]]
                  (case (first term)
                    :ignore state
-                   :const (let [[sql params] (literal expr (second term) false)]
-                            (-> state
-                                (update :conditions conj sql)
-                                (update :params into params)))
+                   :const (let [_            (require! (not (:floating? expr)))
+                                [sql params] (literal expr (second term) false)]
+                            (cond-> (-> state
+                                        (update :conditions conj sql)
+                                        (update :params into params))
+                              (not (:nullable? expr))
+                              (update :fixed into (:raw-sql expr))))
                    :var
                    (let [v      (second term)
                          before (get-in state [:variables v])
+                         _      (require! (not (and before
+                                                    (or (:floating? before)
+                                                        (:floating? expr)))))
                          state  (if before
                                   (let [sql (equivalent before expr true)]
                                     (-> state
                                         (update :conditions conj sql)
                                         (update :nonnull into (:raw-sql before))
                                         (update :nonnull into (:raw-sql expr))
+                                        (cond->
+                                          (not (or (:nullable? before)
+                                                   (:nullable? expr)))
+                                          (update :same conj
+                                                  [(:raw-sql before)
+                                                   (:raw-sql expr)]))
                                         (update :edges
                                                 conj
                                                 {:sql sql
@@ -896,11 +914,14 @@
                                              (fnil conj [])
                                              (first (:sql expr))))]
                      (if (contains? (:bindings request) v)
-                       (let [[sql params]
+                       (let [_ (require! (not (:floating? expr)))
+                             [sql params]
                              (literal expr (get-in request [:bindings v]) true)]
-                         (-> state
-                             (update :conditions conj sql)
-                             (update :params into params)))
+                         (cond-> (-> state
+                                     (update :conditions conj sql)
+                                     (update :params into params))
+                           (not (:nullable? expr))
+                           (update :fixed into (:raw-sql expr))))
                        state))
                    (unsupported!)))
                state
@@ -1177,14 +1198,45 @@
                        (comp (remove native-expressions)
                              (mapcat #(:raw-sql (variables %))))
                        used)
+       ;; A table's key is also determined when each key column equals a
+       ;; determined column or a constant: at most one of its rows joins,
+       ;; and then all its columns are determined.
+       column      (fn [alias c] (str alias "." (jdbc/identifier c)))
+       key-of      (fn [{:keys [alias accepted]}]
+                     (mapv #(column alias %) (pm/key-columns accepted)))
+       determined
+       (loop [known (into projected (:fixed state))]
+         (let [known' (reduce
+                        (fn [known [a b]]
+                          (into known
+                                (mapcat (fn [x y]
+                                          (cond (known x) [y]
+                                                (known y) [x]))
+                                        a b)))
+                        known (:same state))
+               known' (reduce
+                        (fn [known {:keys [alias columns] :as table}]
+                          (if (every? known (key-of table))
+                            (into known (map #(column alias %)) columns)
+                            known))
+                        known' tables)]
+           (if (= known known') known (recur known'))))
        keyed? (and (nil? input)
                    (nil? bound)
                    (not (:applied? protection))
-                   (every? (fn [{:keys [alias accepted]}]
-                             (every? #(projected
-                                        (str alias "." (jdbc/identifier %)))
-                                     (pm/key-columns accepted)))
-                           tables))
+                   (every? #(every? determined (key-of %)) tables))
+       floating (into #{} (keep (fn [[v e]] (when (:floating? e) v)))
+                      (:variables state))
+       _ (require!
+           (or (empty? floating)
+               (and keyed?
+                    (not aggregate?)
+                    (nil? (:window request))
+                    (not-any? (fn [clause]
+                                (and (not= :pattern (:kind clause))
+                                     (some floating
+                                           (tree-seq coll? seq clause))))
+                              (:clauses request)))))
        matched (str "SELECT "
                     (when-not (or extrema-only? keyed?) "DISTINCT ")
                     (str/join ", " distinct-select)

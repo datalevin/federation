@@ -276,6 +276,14 @@ Unsupported LIKE patterns, custom escape arguments, dynamic patterns, and other
 membership collections also stay local. Decimal min/max require fixed column
 scale; floating-point aggregation and unrestricted integral sums stay local.
 
+A relational statement returns `double precision` columns only as projected
+values, never compared, joined, grouped or aggregated: SQL equality,
+`DISTINCT` and grouping merge NaNs and both zeros, which Datalevin keeps
+apart. Such a statement must also return each table's key, or values its key
+is joined to, so that its rows are distinct without `DISTINCT`. The same rule
+lets any statement skip `DISTINCT`: a table joined through its whole primary
+key, to returned columns or constants, adds at most one row to each match.
+
 Text extrema normally use Datalevin ordering. To explicitly request PostgreSQL's
 native text ordering for an aggregate, add a declaration to the quoted query:
 

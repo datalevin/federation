@@ -173,7 +173,8 @@
                      [(identity ?title) ?same]]]
       (is (= #{["Alpha"] ["βeta"] ["x'; DROP TABLE orders; --"]}
              (set (d/q q provider))))
-      (is (not (relational-plan? (d/explain {:run? false} q provider)))))))
+      ;; The pattern runs as SQL; the function runs locally on its rows.
+      (is (relational-plan? (d/explain {:run? false} q provider))))))
 
 (deftest direct-extrema-and-mixed-reducers-preserve-join-witness-semantics
   (sql! (str "CREATE TABLE "
@@ -290,7 +291,8 @@
           (pr-str [fusion? relational? q])))
     (let [provider  (source)
           explained (d/explain {:run? true} (first queries) provider)]
-      (is (not (relational-plan? explained)))
+      ;; Its patterns run as SQL; the local expression runs on their rows.
+      (is (relational-plan? explained))
       (is (zero? (:live-sessions (pg/statistics provider)))))))
 
 (deftest local-expressions-compose-with-native-joins-and-input-collections
@@ -6751,8 +6753,9 @@
                     :in [$k $s]
                     :where [[$s ?t :spend/user ?u]
                             [$k ?c :cust/pos ?u] [$k ?c :cust/state ?st]]}
+        ;; Enough for the split plan, not for the whole join's rows.
         small     #(assoc-in % [:query-source :limits :retained-bytes]
-                             (* 128 1024 1024))
+                             (* 48 1024 1024))
         off       #(assoc-in % [:query-source :planning :pre-aggregate?]
                              false)]
     (doseq [[q args n] [[sum-q [customers provider 100 40000] 4]
@@ -6934,3 +6937,116 @@
                           [$c ?y :tiny/v ?v] [$d ?z :tiny/v ?v]]
                   :query-source {:limits {:retained-bytes 16777216}}}]
     (is (= #{[10] [20]} (set (apply d/q q sources))))))
+
+(deftest computed-keys-run-on-relational-rows
+  ;; IEEE-CIS builds a customer key from columns: the patterns run as one
+  ;; statement and the functions on its rows, with native arithmetic.
+  (sql! (str "CREATE TABLE " (table "readings")
+             " (id bigint PRIMARY KEY, card bigint NOT NULL, addr bigint,"
+             " dt bigint NOT NULL, d1 float8)"))
+  (let [d1   (fn [i] (case (long i) 1 -0.0 2 0.0 3 Double/NaN 4 nil
+                       (double (mod i 4))))
+        rows (for [i (range 1 41)]
+               [i (mod i 3) (when-not (zero? (mod i 7)) (mod i 2))
+                (+ 5 (* i 86400)) (d1 i)])]
+    (doseq [[i c a dt d] rows]
+      (sql! (str "INSERT INTO " (table "readings") " VALUES (" i ", " c ", "
+                 (or a "NULL") ", " dt ", "
+                 (cond (nil? d) "NULL"
+                       (Double/isNaN d) "'NaN'"
+                       :else (str "'" d "'::float8")) ")")))
+    (let [provider (pg/source (accept-relation "readings"
+                                               {:r/card "card" :r/addr "addr"
+                                                :r/dt "dt" :r/d1 "d1"})
+                              *profile*)
+          rules    '[[(customer-key ?t ?k)
+                      [$r ?t :r/card ?c] [$r ?t :r/addr ?a]
+                      [$r ?t :r/dt ?dt] [$r ?t :r/d1 ?d1]
+                      [(quot ?dt 86400) ?day] [(- ?day ?d1) ?start]
+                      [(tuple ?c ?a ?start) ?k]]]
+          ;; NaN equals nothing, so compare its keys by their text.
+          text     #(mapv (fn [x] (if (and (double? x) (Double/isNaN x))
+                                    :nan x)) %)
+          expected (set (for [[_ c a dt d] rows
+                              :when (and a (some? d))]
+                          (text [c a (- (quot dt 86400) d)])))
+          keys-q   '{:find [?k] :in [$r %] :where [(customer-key ?t ?k)]}
+          rows-q   '{:find [?t ?k] :in [$r %] :where [(customer-key ?t ?k)]}
+          inlined  {:find  '[?k]
+                    :in    '[$r]
+                    :where (vec (drop 1 (first rules)))}]
+      (is (= expected (set (map (comp text first)
+                                (d/q keys-q provider rules)))))
+      (is (= expected (set (map (comp text first) (d/q inlined provider)))))
+      (is (= (count (for [[_ _ a _ d] rows :when (and a (some? d))] 1))
+             (count (d/q rows-q provider rules))))
+      (doseq [[q args] [[keys-q [provider rules]] [rows-q [provider rules]]
+                        [inlined [provider]]]]
+        (is (relational-plan? (apply d/explain {:run? true} q args))
+            (pr-str (:find q))))
+      ;; A double is only projected: its sign and NaN come back as stored.
+      (let [values (into {} (d/q '{:find [?i ?x] :in [$r]
+                                   :where [[$r ?t :row/id ?i]
+                                           [$r ?t :r/d1 ?d1]
+                                           [(identity ?d1) ?x]]}
+                                 provider))]
+        (is (= -0.0 (values 1)))
+        (is (neg? (Math/copySign 1.0 (double (values 1)))))
+        (is (pos? (Math/copySign 1.0 (double (values 2)))))
+        (is (Double/isNaN (values 3))))
+      ;; Comparing a double keeps the core path, with the same answer.
+      (let [q '{:find  [?i ?s]
+                :in    [$r]
+                :where [[$r ?t :row/id ?i] [$r ?t :r/d1 ?d1]
+                        [(> ?d1 1.5)] [(* ?d1 2) ?s]]}]
+        (is (= (set (for [[i _ _ _ d] rows
+                          :when (and (some? d) (> d 1.5))]
+                      [i (* d 2)]))
+               (set (d/q q provider))))
+        (is (not (relational-plan? (d/explain {:run? true} q provider))))))))
+
+(deftest keyed-joins-drop-distinct-only-when-keys-fix-rows
+  ;; A sale matches one price through the full key, and every week's price
+  ;; through a partial one: counts would grow if the statement kept a row
+  ;; per match.
+  (sql! (str "CREATE TABLE " (table "sales")
+             " (id bigint PRIMARY KEY, store text NOT NULL,"
+             " item text NOT NULL, week bigint NOT NULL)"))
+  (sql! (str "CREATE TABLE " (table "prices")
+             " (store text, item text, week bigint, price numeric(6,2),"
+             " PRIMARY KEY (store, item, week))"))
+  (sql! (str "INSERT INTO " (table "sales")
+             " SELECT i, 's' || (i % 3), 'i' || (i % 5), i % 4"
+             " FROM generate_series(1, 60) i"))
+  (sql! (str "INSERT INTO " (table "prices")
+             " SELECT 's' || s, 'i' || t, w, s + t + w"
+             " FROM generate_series(0, 2) s, generate_series(0, 4) t,"
+             " generate_series(0, 3) w"))
+  (let [sales  (pg/source (accept-relation "sales"
+                                           {:sale/store "store"
+                                            :sale/item "item"
+                                            :sale/week "week"})
+                          *profile*)
+        prices (pg/source (accept-relation "prices"
+                                           {:price/store "store"
+                                            :price/item "item"
+                                            :price/week "week"
+                                            :price/value "price"}
+                                           {:relation-id :test/prices
+                                            :identity-attribute :price/id})
+                          *profile*)
+        full   '{:find  [(count ?s)]
+                 :in    [$s $p]
+                 :where [[$s ?s :sale/store ?st] [$s ?s :sale/item ?it]
+                         [$s ?s :sale/week ?w]
+                         [$p ?p :price/store ?st] [$p ?p :price/item ?it]
+                         [$p ?p :price/week ?w] [$p ?p :price/value ?v]]}
+        part   '{:find  [?s ?st]
+                 :in    [$s $p]
+                 :where [[$s ?s :sale/store ?st] [$s ?s :sale/item ?it]
+                         [$p ?p :price/store ?st] [$p ?p :price/item ?it]]}]
+    (is (= [[60]] (vec (d/q full sales prices))))
+    (is (relational-plan? (d/explain {:run? true} full sales prices)))
+    (is (= 60 (count (d/q part sales prices))))
+    (is (= [[60]] (vec (d/q (assoc part :find '[(count ?s)])
+                            sales prices))))))
