@@ -207,7 +207,8 @@
                         :conversion-version 1
                         :identity-version
                         (get declaration :identity-version 0)}}]
-    (ensure! (<= (count used) 128) :mapping)
+    ;; PostgreSQL's own limit on a table's columns.
+    (ensure! (<= (count used) 1600) :mapping)
     accepted))
 
 (defn accept

@@ -685,7 +685,7 @@
    (relation table)
    (when statistics-columns
      (ensure! (and (vector? statistics-columns)
-                   (<= 1 (count statistics-columns) 128)
+                   (<= 1 (count statistics-columns) 1600)
                    (every? string? statistics-columns))
               :discovery))
    (let

@@ -673,6 +673,31 @@
                    [(list '= '?a (java.math.BigDecimal.
                                    "1E+100000"))]]}
           false)
+    (same {:find '[?a (count ?e)] :in '[$s]
+           :where [['$s '?e :amount/amount '?a]
+                   [(list '= '?a (java.math.BigDecimal.
+                                   "1E-100000"))]]}
+          false)
     (same '[:find (count ?e) :in $s :where [$s ?e :amount/big ?b]
             [$s ?e :amount/whole ?w] [(= ?b ?w)]]
           false)))
+
+(deftest tiny-decimal-literals-decline-before-rescaling
+  ;; 1E-100000 has digits far past scale 2: it declines without expanding
+  ;; the value, which took about 8.5 MB.
+  (let [rescale   (requiring-resolve
+                    'datalevin.federation.sql.relational/decimal-param)
+        bean      ^com.sun.management.ThreadMXBean
+                  (java.lang.management.ManagementFactory/getThreadMXBean)
+        thread    (.getId (Thread/currentThread))
+        allocated #(.getThreadAllocatedBytes bean thread)
+        declined? (fn [x s]
+                    (try (rescale x s) false
+                         (catch clojure.lang.ExceptionInfo _ true)))]
+    (is (= 0.50M (rescale 0.5M 2)))
+    (is (= 0.5M (rescale 0.50M 1)))
+    (is (declined? 0.05M 1))
+    (let [tiny   (java.math.BigDecimal. "1E-100000")
+          before (allocated)]
+      (is (declined? tiny 2))
+      (is (< (- (allocated) before) (* 1024 1024))))))

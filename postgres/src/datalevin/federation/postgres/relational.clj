@@ -1151,20 +1151,23 @@
        ;; just a few dozen groups even for a primary key with a million
        ;; values. Estimate group count on the raw key in the same scoped
        ;; FROM/WHERE.
+       ;; Every grouping variable must have a raw long or string column.
        estimate-key (when (and (::estimate? request)
                                aggregate?
                                (nil? input)
                                (nil? bound)
                                (nil? (:window request))
-                               (= 1 (count grouping))
-                               (= 2 (count (:find request)))
-                               (some #(= :sum (:operator %)) (:find request)))
-                      (some (fn [{:keys [kind variable]}]
-                              (when (and (= :variable kind)
-                                         (#{:long :string}
-                                          (:type (variables variable))))
-                                (first (:sql (variables variable)))))
-                            (:find request)))
+                               (seq grouping)
+                               (every? #(or (= :variable (:kind %))
+                                            (#{:count :sum} (:operator %)))
+                                       (:find request)))
+                      (let [keys (for [{:keys [kind variable]} (:find request)
+                                       :when (= :variable kind)]
+                                   (when (#{:long :string}
+                                          (:type (variables variable)))
+                                     (first (:sql (variables variable)))))]
+                        (when (and (seq keys) (every? some? keys))
+                          (str/join ", " keys))))
        ;; Delegated relations are tables with a validated primary key. When
        ;; the projection carries every joined table's key columns, each
        ;; matched row is already distinct, and DISTINCT would only hash or

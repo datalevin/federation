@@ -125,6 +125,10 @@ that completed matched the oracle. "Raised" means the task passed only with
 | `m24` | p1a–d, p2b, p3, c1a–c, c2–c5, c8, c12 | none | p2a, c6, c7, c9–c11, c13, b-a1 |
 | `m1`, after fixes 1 and 6 | p1a–d, p2a, p2b, p3, c1a–c, c2–c5, c8, c10–c12 | c6, c7, b-a1 | c9, c13 |
 | `m6`, after fixes 1 and 6 | p1a–d, p2b, p3, c1a–c, c2–c5, c8, c12 | p2a, c7, c10, c11, b-a1 (expanded) | c6, c9, c13, b-a1 (rules) |
+| `m1`, after fixes 2, 3 and 9 | p1a–d, p2a, p2b, p3, c1a–c, c2–c6, c7 (expanded), c8, c10–c12 | c7 (rules), b-a1 | c9, c13 |
+| c13 only, after fix 11 | `m1` (4.8 s), `m6` (5.7 s) | `m24` (18 s) | none |
+| `m24`, after fix 12 | c7 (51 s), c10 (2.4 s), c11 (6.5 s), c13 (13 s), p2a (46 s) | none | b-a1 |
+| b-a1 only, after the union fix | none | `m6` (90–117 s) | `m24` (9.1 GB of 8 GiB) |
 
 Findings for the engine:
 
@@ -135,11 +139,14 @@ Findings for the engine:
    rate but are not counted. After the fix, no task fails on requests; on
    m1, p2a and c10 pass with default limits, and every remaining
    default-limit failure is retained bytes.
-2. **Retained memory.** With raised limits, scans that join external rows
-   to native or file data retain 8 GiB or more at m24: c6, c7, c10, c11,
-   p2a and b-a1.
-3. **Native joins.** c13 (`txn-place` with `customer-home`) retains 10 GiB
-   already at m1. c9, after expansion, retains 10 GiB on the native side.
+2. **Retained memory (fixed except b-a1, 12).** With raised limits, scans
+   that joined external rows to native or file data retained 8 GiB or more
+   at m24: c7, c10, c11, p2a and b-a1. The core charged about 6 KB per
+   joined row while executing and 4 KB more per row to group the result.
+   c6 is fixed by aggregating first (9).
+3. **Native joins (fixed for c13, 11).** c13 (`txn-place` with
+   `customer-home`) retained 10 GiB already at m1. c9, after expansion,
+   retains 10 GiB on the native side.
 4. **Negation.** An external `not` may hold only patterns and allowlisted
    predicates: a rule call (c9) or a nested `not` inside it is
    unsupported. B-A1 avoids this with a positive rule.
@@ -153,3 +160,62 @@ Findings for the engine:
    equal.
 8. **The oracle.** It is 10 to 100 times faster on every passing scan task
    (c7 at m6: 71 s against 0.35 s).
+9. **Aggregation before the join (fixed for c6).** When a grouped query's
+   aggregates all come from one entity of one source and the rest of the
+   query is in another compute context, the core can aggregate that
+   source's part first and combine partials (`count` and decimal `sum`
+   only). It splits up front when PostgreSQL estimates at most one group
+   per eight rows and the rest is unfiltered, and reruns split any plan
+   that runs out of memory. c6 now passes every window with default limits
+   (m24: 3 s, after failing at 8 GiB); c7's expanded form passes at m1 and
+   m6. c10, whose rest is native data, splits since fix 12, and c13's first
+   query calls `txn-place` on the aggregated entity (now handled, 11).
+10. **Estimates.** File sources report exact scan counts, and PostgreSQL
+   scales per-key lookups by the selectivity of filters probed with
+   `EXPLAIN`, including windows given as scalar inputs. Native reads count
+   their rows for constants, scalar inputs and long or instant ranges, so
+   a counted file scan no longer jumps ahead of a selective native read.
+11. **Rule bodies and native lookups (c13).** A rule with several bodies
+   that provably match disjoint transactions (one needs `:txn/zip`, the
+   other its absence) runs as one split query per body, and their partial
+   counts are added per group. Absences on the transaction join the
+   PostgreSQL part. On the native side, a read sharing no variables with a
+   multi-row input waits for keys, reads keyed by input values run fewest
+   rows per value first, and an untyped attribute such as `:spelling/zip`
+   is scanned once and hash-joined rather than scanned per key (52 s to
+   2.5 s at m1). PostgreSQL group estimates now use the raw key columns
+   (915,145 estimated groups became 1,628), so c13's second query splits
+   up front at m24 (28.5 s to 1.5 s). c13 passes m1 and m6 with default
+   limits. At m24 the zip body's outer query still retains just over
+   1 GiB: its 89,448 partial rows join several native lookups each, the
+   per-row charge in finding 2.
+12. **Charges that outlive their rows.** A profile of live reservations at
+   the peak showed most of the retained bytes were charged for memory the
+   query did not hold:
+   - rows bound into a file lookup became maps charged for the plan's
+     column symbols and again for values the earlier step already paid
+     for (887 MB of c13's 2.0 GB peak at m24);
+   - partial input rows paid a 256-byte base per value and their containers
+     twice;
+   - native lookup keys stayed charged after their scan;
+   - delegated rows were charged three or four times, through cursor
+     staging, the result processor's 4 KB-per-row workspace, branch results
+     and the union merge, all held to the end (15 KB per row for b-a1).
+
+   Each charge now ends with what it pays for, borrowed immutable values
+   are not charged again, and a result row whose copy is itself is charged
+   once. c13's peak fell to 672 MB and b-a1's at m6 from 11.5 GB to 2.4 GB.
+   c7, c11 and c13 pass m24 with default limits. c10 now splits (9) with a
+   native rest, up front when it has `:having`, which fragment plans
+   decline. p2a reruns with PostgreSQL's DISTINCT after the fact scan runs
+   out of memory, so it passes but pays for the failed attempt.
+
+   b-a1's union of delegated branches charged each row again for the
+   merge. Staged rows now release their charges as the result charges the
+   same rows. Its first query peaks at 1.8 KB per row, 5.6 GB at m24.
+13. **Unions with one branch that is not a fragment (b-a1).** The rule
+   `txn-unplaced` has three bodies. Two join native spellings and run as
+   fragments. The third reads PostgreSQL only, so it has no native join
+   key, and fragment planning declined it. That sent the whole union to the
+   general path, which held over 16 GB at m24. Such a branch now runs as one
+   whole relational query on the same session.

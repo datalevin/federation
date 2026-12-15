@@ -161,11 +161,14 @@
   digits. Rescaling preserves every comparison, ordered or equal. The
   projected precision (existing precision plus the scale shift) is
   checked before expanding: rescaling a compact 1E+100000 would
-  otherwise allocate the full expanded unscaled value first."
+  otherwise allocate the full expanded unscaled value first. A nonzero
+  value projecting below one digit, such as 1E-100000 at scale 2, has
+  digits past the new scale and can never rescale exactly."
   [x s]
   (let [y (if (some? s)
             (do (require! (or (zero? (.signum ^BigDecimal x))
-                              (<= (+ (.precision ^BigDecimal x)
+                              (<= 1
+                                  (+ (.precision ^BigDecimal x)
                                      (long s)
                                      (- (.scale ^BigDecimal x)))
                                   38)))

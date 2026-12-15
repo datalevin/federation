@@ -1,8 +1,10 @@
 (ns datalevin.federation.postgres-integration-test
   (:require
+   [clojure.string :as str]
    [clojure.test :refer [deftest is use-fixtures]]
    [datalevin.core :as d]
    [datalevin.federation.entity-ref :as ref]
+   [datalevin.federation.file :as file]
    [datalevin.federation.install :as install]
    [datalevin.federation.mapping :as mapping]
    [datalevin.federation.postgres :as pg]
@@ -691,6 +693,20 @@
       (is (not
             (relational-plan?
               (d/explain {:run? false} q (pg/source accepted *profile*))))))))
+
+(deftest unused-native-inputs-keep-relational-delegation
+  (let [q        '{:find  [?id]
+                   :in    [$ $p]
+                   :where [[$p ?e :order/id ?id]
+                           (not [$p ?e :order/amount _])]}
+        native   (d/empty-db)
+        provider (source)
+        ;; A native database the query reads keeps the core plan.
+        reads    (update q :where conj '[?e :order/id ?id])]
+    (is (= #{[2]} (set (d/q q native provider)) (set (d/q q native (eager)))))
+    (is (relational-plan? (d/explain {:run? false} q native provider)))
+    (is (not (relational-plan?
+               (d/explain {:run? false} reads native provider))))))
 
 (deftest delegated-aggregates-enforce-output-row-and-input-conversion-limits
   (sql!
@@ -3536,14 +3552,19 @@
                         (assoc :data-source pool))
         provider    (pg/source accepted profile)
         ordinary    (pg/source *accepted* profile)
+        ;; The first connection fits (from 1.75 MiB); the validation
+        ;; connection does not (until 2.75 MiB).
         ctl         (control/create {:limits {:retained-bytes
-                                              (* 16 1024 1024)}})
+                                              (* 2 1024 1024)}})
         invocation  (assoc (request provider ctl)
                            :source-descriptors
                            [(spi/-source-info provider)
                             (spi/-source-info ordinary)])]
     (try (is (= :query-source/limit
-                (category #(spi/-open-session provider invocation))))
+                ;; A session that opens anyway is closed, so its transaction
+                ;; cannot block the fixture's DROP SCHEMA.
+                (category #(spi/-close-session!
+                             (spi/-open-session provider invocation)))))
          (is (= 1 @checkouts))
          (is (every? #(.isClosed ^Connection %) @connections))
          (is (released? ctl))
@@ -6270,6 +6291,82 @@
       (is (zero? (:live-sessions (pg/statistics provider))))
       (finally (d/close conn) (u/delete-files path)))))
 
+(deftest unions-mix-fragments-with-whole-relational-branches
+  ;; The first body joins native spellings and runs as a fragment. The second
+  ;; reads the transactions only, so it has no native join key and runs as
+  ;; one relational query, on the same session.
+  (sql! (str "CREATE TABLE "
+             (table "txn")
+             " (id bigint PRIMARY KEY, n bigint, city text, state text)"))
+  (sql! (str "INSERT INTO "
+             (table "txn")
+             " SELECT i, i, 'city' || (i % 20),"
+             " CASE WHEN i % 5 = 0 THEN NULL ELSE 'S' || (i % 4) END"
+             " FROM generate_series(1,400) i"))
+  (let [path     (u/tmp-dir (str "federation-postgres-mixed-" (random-uuid)))
+        conn     (d/get-conn path
+                             {:spelling/city {:db/valueType :db.type/string}
+                              :spelling/place {:db/valueType :db.type/string}}
+                             {:background-sampling? false})
+        provider (pg/source (accept-relation "txn"
+                                             {:txn/n "n"
+                                              :txn/city "city"
+                                              :txn/state "state"})
+                            *profile*)
+        ;; No place for the spelling, or no state at all.
+        rules    '[[(unplaced ?t)
+                    [$txn ?t :txn/city ?c] [?s :spelling/city ?c]
+                    (not [?s :spelling/place _])]
+                   [(unplaced ?t)
+                    [$txn ?t :txn/city _] (not [$txn ?t :txn/state _])]]
+        q        '{:find  [?n ?c]
+                   :in    [$ $txn % ?lo]
+                   :where [[$txn ?t :txn/n ?n] [(>= ?n ?lo)]
+                           [$txn ?t :txn/city ?c] (unplaced ?t)]}
+        ;; Cities 0 to 9 have no place; a multiple of 5 has no state. Both
+        ;; hold for some rows.
+        expected (set (for [i     (range 101 401)
+                            :when (or (< (mod i 20) 10) (zero? (mod i 5)))]
+                        [i (str "city" (mod i 20))]))
+        n        (count expected)]
+    (try
+      (d/transact! conn
+                   (vec (for [i (range 20)]
+                          (cond-> {:spelling/city (str "city" i)}
+                            (<= 10 i) (assoc :spelling/place
+                                             (str "place" i))))))
+      (let [args [(d/db conn) provider rules 101]]
+        (is (= expected (set (apply d/q q args))))
+        (doseq [run? [false true]]
+          (is (= [:relational-fragment-v1 :relational-v1]
+                 (filterv #{:relational-fragment-v1 :relational-v1}
+                          (map :policy
+                               (:regions (apply d/explain {:run? run?} q
+                                                args)))))))
+        (is (= ["relational-fragment" "relational"]
+               (mapv :alternative-id
+                     (:cursors (apply d/explain {:run? true} q args)))))
+        ;; A row both bodies return is one result.
+        (is (= n (count (apply d/q
+                               (assoc q :query-source
+                                      {:limits {:result-rows n}})
+                               args))))
+        (is (= :query-source/limit
+               (category #(apply d/q
+                                 (assoc q :query-source
+                                        {:limits {:result-rows (dec n)}})
+                                 args))))
+        ;; Shapes that process the merged rows again.
+        (is (= (set (map second expected))
+               (set (apply d/q (assoc q :find '[[?c ...]]) args))))
+        (is (= (take 5 (sort expected))
+               (apply d/q (assoc q :order-by '[?n :asc] :limit 5) args)))
+        ;; Counts need disjoint fragments, so overlapping bodies keep the core.
+        (is (= (frequencies (map second expected))
+               (into {} (apply d/q (assoc q :find '[?c (count ?n)]) args)))))
+      (is (zero? (:live-sessions (pg/statistics provider))))
+      (finally (d/close conn) (u/delete-files path)))))
+
 (deftest fragment-rows-stream-when-they-name-their-native-group
   ;; Each spelling is one native group, keyed by city and state. A row's ?t
   ;; fixes both through cardinality-one columns, so [?t ?p] rows are distinct
@@ -6469,7 +6566,9 @@
   ;; users.
   (sql! (str "CREATE TABLE " (table "spend")
              " (id bigint PRIMARY KEY, usr bigint NOT NULL,"
-             " amount numeric(10,2) NOT NULL, ts bigint NOT NULL)"))
+             " amount numeric(10,2) NOT NULL, ts bigint NOT NULL)"
+             ;; Statistics appear only through the ANALYZE below.
+             " WITH (autovacuum_enabled = false)"))
   (sql! (str "INSERT INTO " (table "spend")
              " SELECT i, i % 7, (i % 13) * 1.25, i"
              " FROM generate_series(1, 50000) i"))
@@ -6538,8 +6637,153 @@
       (is (= '[?u (sum ?amt)] (get-in plan [:pre-aggregate :inner-query
                                              :find])))
       (is (= (set (apply d/q (off sum-q) args)) (set (apply d/q sum-q args))))
-      ;; A filter on the rest lets placement restrict the source instead.
-      (is (nil? (:pre-aggregate
-                  (apply d/explain {:run? false}
-                         (update sum-q :where conj '[(= ?st "CA")]) args)))))
+      ;; The 7 per-user partial rows are not results: 4 states fit a limit
+      ;; of 4 rows, and the limit still applies to the states.
+      (let [rows #(assoc-in sum-q [:query-source :limits :result-rows] %)]
+        (is (some? (:pre-aggregate (apply d/explain {:run? false} (rows 4)
+                                          args))))
+        (is (= (set (apply d/q (off sum-q) args))
+               (set (apply d/q (rows 4) args))))
+        (is (= :query-source/limit (category #(apply d/q (rows 3) args)))))
+      ;; A join key given as a scalar input is bound once, unsplit.
+      (let [keyed (update sum-q :in conj '?u)
+            args  (conj args 2)]
+        (is (nil? (:pre-aggregate (apply d/explain {:run? false} keyed args))))
+        (is (= (set (apply d/q (off keyed) args))
+               (set (apply d/q keyed args)))))
+      ;; Explanations show the generated queries' shape: no authorization,
+      ;; and no constants.
+      (let [secret  (-> sum-q
+                        (assoc-in [:query-source :authorization]
+                                  {:principal-id :application
+                                   :token        "secret-token-7"})
+                        (update :where conj '[(> ?amt 1.11M)]))
+            plan    (apply d/explain {:run? false} secret args)
+            exposed (pr-str (:pre-aggregate plan))]
+        (is (some? (:pre-aggregate plan)))
+        (is (not (.contains (pr-str plan) "secret-token-7")))
+        (is (not (.contains exposed "1.11")))
+        (is (not-any? #(contains? (get-in plan [:pre-aggregate %])
+                                  :query-source)
+                      [:inner-query :outer-query]))
+        (is (some #{'[(> ?amt _)]}
+                  (get-in plan [:pre-aggregate :inner-query :where])))
+        (is (some #{'[$s ?t :spend/amount ?amt]}
+                  (get-in plan [:pre-aggregate :inner-query :where]))))
+      ;; Estimates and execution run in separate runtimes but share one
+      ;; request limit: a limit below what the providers saw fails.
+      (let [stats  #(reduce + (map (comp :external-requests pg/statistics)
+                                   [provider customers]))
+            before (stats)
+            _      (apply d/q sum-q args)
+            used   (- (stats) before)]
+        (is (= :query-source/limit
+               (category #(apply d/q
+                                 (assoc-in sum-q
+                                           [:query-source :limits
+                                            :external-requests]
+                                           (dec used))
+                                 args)))))
+      ;; A filter on the rest lets placement restrict the source by the
+      ;; rest's keys. Counting them would acquire the rest's sources outside
+      ;; the query, so the placed plan runs.
+      (let [ca (update sum-q :where conj '[(= ?st "CA")])]
+        (is (nil? (:pre-aggregate (apply d/explain {:run? false} ca args))))
+        (is (= (set (apply d/q (off ca) args)) (set (apply d/q ca args)))))
+      ;; Planning acquires only the aggregated source: customers in a file
+      ;; that can be acquired once still answer, split or placed.
+      (let [dir      (str (java.nio.file.Files/createTempDirectory
+                            "pre-aggregate"
+                            (make-array java.nio.file.attribute.FileAttribute
+                                        0)))
+            path     (str dir "/customers.ednl")
+            _        (.mkdirs (java.io.File. dir "spools"))
+            _        (spit path
+                           (apply str
+                                  (for [[pos state] [[1 "CA"] [1 "CA"]
+                                                     [2 "CA"] [2 "NY"]
+                                                     [3 "NY"] [4 "WA"]
+                                                     [5 "WA"] [0 "OR"]
+                                                     [9 "OR"]]]
+                                    (str (pr-str {:pos pos :state state})
+                                         "\n"))))
+            field    (fn [type name]
+                       {:type        type
+                        :extraction  {:shape      :value
+                                      :expression [:field name]}
+                        :cardinality :one
+                        :null        :absent
+                        :conversion  {:version 1}})
+            accepted (file/accept-mapping
+                       {:relation-id        :test/customer-file
+                        :source-instance-id (UUID/randomUUID)
+                        :domain             :customer
+                        :identity-epoch     0
+                        :identity-attribute :cust/id
+                        :scope              {:id "customers:all" :kind :full
+                                             :parameters {}}
+                        :attributes         {:cust/pos (field :long :pos)
+                                             :cust/state
+                                             (field :string :state)}}
+                       (file/manifest path (UUID/randomUUID)))
+            once     #(file/source accepted
+                                   {:path               path
+                                    :compute-context-id :test/customer-file
+                                    :reopen             :once
+                                    :spool-directory    (str dir "/spools")})
+            expected (fn [q]
+                       (set (apply d/q (off q) customers (rest args))))]
+        (doseq [q [sum-q (update sum-q :where conj '[(= ?st "CA")])]]
+          (is (= (expected q) (set (apply d/q q (once) (rest args))))
+              (pr-str (:where q)))
+          (is (map? (apply d/explain {:run? false} q (once) (rest args))))))
+      ;; A collection input restricts the source's rows before grouping, so
+      ;; it keeps the whole query: ts 1 is user 1 (CA, 1.25) and ts 2 user
+      ;; 2 (CA and NY, 2.50).
+      (let [listed (assoc sum-q
+                          :in '[$k $s [?ts ...]]
+                          :where (into '[[$s ?t :spend/ts ?ts]]
+                                       (drop 3 (:where sum-q))))
+            args   [customers provider [1 2]]]
+        (is (nil? (:pre-aggregate (apply d/explain {:run? false} listed args))))
+        (is (= #{["CA" 3.75M] ["NY" 2.50M]}
+               (set (apply d/q listed args))
+               (set (apply d/q (off listed) args))))))
     (is (zero? (:live-sessions (pg/statistics provider))))))
+
+(deftest wide-tables-map-every-column-and-sessions-open-small
+  ;; IEEE-CIS has 339 feature columns in one table. PostgreSQL allows 1600,
+  ;; and every one can be mapped, with statistics, in one relation.
+  (let [n     339
+        cols  (mapv #(str "v" %) (range n))]
+    (sql! (str "CREATE TABLE " (table "wide") " (id bigint PRIMARY KEY, "
+               (str/join ", " (map #(str % " bigint") cols)) ")"))
+    (sql! (str "INSERT INTO " (table "wide") " SELECT i, "
+               (str/join ", " (map-indexed (fn [j _] (str "i * " j)) cols))
+               " FROM generate_series(1, 20) i"))
+    (sql! (str "ANALYZE " (table "wide")))
+    (let [attrs    (into {} (map #(vector (keyword "wide" %) %)) cols)
+          provider (pg/source (accept-relation "wide" attrs) *profile*)]
+      ;; Row i holds i * j in column vj.
+      (is (= #{[6 1014]}
+             (d/q '[:find ?a ?c :in $w :where [$w ?e :wide/v1 3]
+                    [$w ?e :wide/v2 ?a] [$w ?e :wide/v338 ?c]]
+                  provider)))))
+  ;; A session reserves its connection, not 8 MiB: four sources in four
+  ;; compute contexts open within 16 MiB.
+  (sql! (str "CREATE TABLE " (table "tiny")
+             " (id bigint PRIMARY KEY, v bigint)"))
+  (sql! (str "INSERT INTO " (table "tiny") " VALUES (1, 10), (2, 20)"))
+  (let [sources (vec (for [i (range 4)]
+                       (pg/source (accept-relation "tiny" {:tiny/v "v"}
+                                                   {:relation-id
+                                                    (keyword "tiny"
+                                                             (str "r" i))})
+                                  (assoc *profile* :compute-context-id
+                                         (keyword "tiny" (str "c" i))))))
+        q       '{:find  [?v]
+                  :in    [$a $b $c $d]
+                  :where [[$a ?w :tiny/v ?v] [$b ?x :tiny/v ?v]
+                          [$c ?y :tiny/v ?v] [$d ?z :tiny/v ?v]]
+                  :query-source {:limits {:retained-bytes 16777216}}}]
+    (is (= #{[10] [20]} (set (apply d/q q sources))))))

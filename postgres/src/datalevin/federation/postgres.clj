@@ -45,6 +45,11 @@
    :limits])
 (def ^:private request-constraints {:max-concurrent-requests 1 :rate-limit nil})
 (def ^:private empty-charge (value/value-charge []))
+(def ^:private connection-bytes
+  ;; Heap held by an open connection and its session state: about 73 KB
+  ;; measured for an idle pgjdbc connection in a repeatable-read
+  ;; transaction, with margin. Result pages are charged per page.
+  1048576)
 
 (defn- active!
   [session]
@@ -877,7 +882,7 @@
           ;; Keep it pinned while a temporary, equally authorized
           ;; connection checks versions.
           (let [ctl          (:control context)
-                token        (spi/reserve! ctl {:retained-bytes 8388608})
+                token        (spi/reserve! ctl {:retained-bytes connection-bytes})
                 connection   (atom nil)
                 registration (volatile! nil)]
             (try
@@ -922,7 +927,7 @@
         (spi/reserve!
           ctl
           {:retained-bytes
-           (+ 8388608
+           (+ connection-bytes
               (* 4 (value/value-charge (:source-descriptors request))))}))
       (reset! limiter (spi/request-limiter ctl request-constraints))
       (let [views    (into

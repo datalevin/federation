@@ -121,7 +121,9 @@ A dropped and recreated table requires explicit rediscovery and acceptance.
 Key columns may use integer, text/varchar, UUID, enum, or the listed date/time
 types. Numeric and interval keys are unsupported. Domains, `char`, `citext`,
 arrays, and JSON/JSONB are not mapped. You can select supported columns without
-mapping the other columns in a table.
+mapping the other columns in a table. A relation can map up to 1,600 columns,
+PostgreSQL's limit for a table; a relational statement with more than 128
+output columns runs in the core instead.
 
 Numeric, date, timestamp, and interval infinities, and SQL `24:00`, fail when
 read. Intervals preserve months and days separately from microseconds.
@@ -409,7 +411,12 @@ and `:limit :statement-timeout` when the driver exposes that reason in English.
 Defaults allow 1,024 external requests and 1 GiB of retained memory,
 shared by provider state, joins, and results. Connection setup, catalog reads,
 and cursor fetches consume requests. At 128 rows per fetch, a 100,000-row scan
-needs 782 fetches plus setup; multiple accesses share the budget.
+needs 782 fetches plus setup; multiple accesses share the budget. Each open
+session reserves 1 MiB for its connection plus a charge proportional to its
+mapping descriptors; result pages are reserved separately. Group-count
+estimates for a delegated `count` or `sum` group on the raw key columns
+when they are long or text, since the guarded projection hides the
+columns' statistics from PostgreSQL.
 
 Lookup batches accept at most 256 keys and 2 MiB of bindings. Larger fetches
 reduce request counts but reserve more memory. Raising `:max-row-bytes` also
