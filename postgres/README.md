@@ -158,10 +158,20 @@ Use a positive identity pattern and `not` to find existing rows with no value:
      orders)
 ```
 
-Bound `not` and `not-join` support positive fact bodies over external sources.
+Bound `not` and `not-join` support positive fact bodies over external sources,
+with flat scalar calls such as `tuple` or arithmetic, which Datalevin
+evaluates.
 Failed or incomplete reads never prove absence. Nested negation and external
 negative recursion are unsupported. Eligible scalar absence checks execute as
-SQL `IS NULL`; other supported shapes run in Datalevin.
+SQL `IS NULL`. A `not` whose body holds facts of one source group, sharing
+only variables the query's facts bind, executes as SQL `NOT EXISTS` within
+the whole-query statement, for example a foreign-key check over two
+relations. When such a body reads native data alone, Datalevin runs it first
+and sends its values; the statement then excludes them with `NOT EXISTS`
+over one array parameter per column. Text compares under `COLLATE "C"`,
+integers within their column's range, and uuids and booleans exactly; a
+value no column can hold is left to Datalevin's own check. Other supported
+shapes run in Datalevin.
 
 To keep a row with a missing value, bind `nil` explicitly. Use
 `:ignore-nil-extrema` when selected `min` or `max` aggregates should ignore nil

@@ -581,6 +581,47 @@
             "EXISTS (SELECT 1 FROM selected)"))]
     {:sql sql :params [(long limit) (long offset)]}))
 
+(def ^:private max-anti-values 65536)
+
+(defn- anti-kind
+  "How values compare with a column of this type, exactly as Datalevin
+  compares them, or nil."
+  [type]
+  (case type
+    ("text" "varchar") {:kind :text :cast "text"}
+    "int2" {:kind :long :cast "int2" :min Short/MIN_VALUE :max Short/MAX_VALUE}
+    "int4" {:kind :long :cast "int4"
+            :min Integer/MIN_VALUE :max Integer/MAX_VALUE}
+    "int8" {:kind :long :cast "int8" :min Long/MIN_VALUE :max Long/MAX_VALUE}
+    "uuid" {:kind :uuid :cast "uuid"}
+    "bool" {:kind :bool :cast "bool"}
+    nil))
+
+(defn- anti-value?
+  [{:keys [kind min max]} x]
+  (case kind
+    :text (string? x)
+    :long (and (instance? Long x) (<= (long min) (long x) (long max)))
+    :uuid (uuid? x)
+    :bool (boolean? x)))
+
+(defn- anti-array
+  "A PostgreSQL array literal of the values."
+  [{:keys [kind]} values]
+  (str "{"
+       (str/join ","
+                 (map (fn [x]
+                        (case kind
+                          :text (str "\""
+                                     (-> ^String x
+                                         (str/replace "\\" "\\\\")
+                                         (str/replace "\"" "\\\""))
+                                     "\"")
+                          :bool (if x "t" "f")
+                          (str x)))
+                      values))
+       "}"))
+
 (defn- table-sql
   [{:keys [alias accepted]}]
   (str "ONLY " (jdbc/relation (get-in accepted [:requirements :table]))
@@ -765,173 +806,181 @@
        predicates (filterv #(#{:predicate :boolean} (:kind %))
                            (:clauses request))
        absences (filterv #(= :absence (:kind %)) (:clauses request))
+       antis (filterv #(= :anti (:kind %)) (:clauses request))
+       anti-values (filterv #(= :anti-values (:kind %)) (:clauses request))
        _ (require! (= (count (:clauses request))
-                      (+ (count patterns) (count predicates) (count absences))))
+                      (+ (count patterns)
+                         (count predicates)
+                         (count absences)
+                         (count antis)
+                         (count anti-values))))
        sample-key (:datalevin.query.source/fanout-key request)
        carrier (:datalevin.query.source/integer-reference-key request)
        native-specs (:datalevin.query.source/native-extrema request)
        source-order (zipmap (map :symbol (:sources request)) (range))
+       add-pattern
+       (fn [{:keys [tables] :as state} {:keys [id kind source-symbol terms]}]
+         (let [optional?      (= :optional kind)
+               [entity [_ attribute] val] terms
+               accepted       (views source-symbol)
+               _              (require! (and accepted
+                                             (= :const (first (second terms)))
+                                             (= 3 (count terms))))
+               key            [source-symbol
+                               (if (= :ignore (first entity))
+                                 [:occurrence id]
+                                 entity)]
+               alias          (or (get-in tables [key :alias])
+                                  (str (:prefix state "r") (count tables)))
+               columns        (pm/attribute-columns accepted attribute)
+               _              (require!
+                                (and (seq columns)
+                                     (or (not optional?)
+                                         (and (contains? tables key)
+                                              (= 1 (count columns))
+                                              (= :var (first val))
+                                              (nil? (get-in accepted
+                                                            [:attributes
+                                                             attribute
+                                                             :reference]))))))
+               attribute-type (if (= attribute
+                                     (get-in accepted [:identity :attribute]))
+                                (if (= 1 (count columns))
+                                  (pm/types (get-in accepted
+                                                    [:requirements :columns
+                                                     (first columns) :type]))
+                                  :data)
+                                (or (get-in accepted
+                                            [:attributes attribute :reference
+                                             :type])
+                                    (get-in accepted
+                                            [:attributes attribute :type])))
+               expressions    [(expression accepted
+                                           alias
+                                           (pm/key-columns accepted)
+                                           (get-in accepted [:identity :type])
+                                           :ref)
+                               (assoc (expression
+                                        accepted
+                                        alias
+                                        columns
+                                        attribute-type
+                                        (cond (= :custom
+                                                 (:kind attribute-type))
+                                              :ref
+                                              (> (count columns) 1) :tuple
+                                              :else :scalar))
+                                      :nullable?
+                                      optional?)]
+               table          {:alias alias
+                               :source-symbol source-symbol
+                               :ordinal (get-in tables
+                                                [key :ordinal]
+                                                [(source-order source-symbol)
+                                                 (count tables)])
+                               :accepted accepted
+                               :columns (into
+                                          (get-in tables [key :columns] #{})
+                                          (concat (pm/key-columns accepted)
+                                                  columns))}
+               native-spec    (when (= :var (first val))
+                                (get native-specs (second val)))
+               state          (if (and native-spec
+                                       (= source-symbol (:source native-spec))
+                                       (= attribute (:attribute native-spec)))
+                                (do (require!
+                                      (and (= 1 (count columns))
+                                           (#{"text" "varchar"}
+                                            (first (:types (second
+                                                             expressions))))))
+                                    (assoc-in state
+                                      [:native-expressions (second val)]
+                                      {:sql (:raw-sql (second expressions))
+                                       :aliases #{alias}
+                                       :collation (get-in accepted
+                                                          [:requirements
+                                                           :columns
+                                                           (first columns)
+                                                           :collation])}))
+                                state)
+               state          (cond-> (assoc-in state [:tables key] table)
+                                (not optional?)
+                                (update :conditions
+                                        into
+                                        (map #(str alias
+                                                   "."
+                                                   (jdbc/identifier %)
+                                                   " IS NOT NULL")
+                                             columns)))]
+           (reduce
+             (fn [state [term expr]]
+               (case (first term)
+                 :ignore state
+                 :const (let [_            (require! (not (:floating? expr)))
+                              [sql params] (literal expr (second term) false)]
+                          (cond-> (-> state
+                                      (update :conditions conj sql)
+                                      (update :params into params))
+                            (not (:nullable? expr))
+                            (update :fixed into (:raw-sql expr))))
+                 :var
+                 (let [v      (second term)
+                       before (get-in state [:variables v])
+                       _      (require! (not (and before
+                                                  (or (:floating? before)
+                                                      (:floating? expr)))))
+                       state  (if before
+                                (let [sql (equivalent before expr true)]
+                                  (-> state
+                                      (update :conditions conj sql)
+                                      (update :nonnull into (:raw-sql before))
+                                      (update :nonnull into (:raw-sql expr))
+                                      (cond->
+                                        (not (or (:nullable? before)
+                                                 (:nullable? expr)))
+                                        (update :same conj
+                                                [(:raw-sql before)
+                                                 (:raw-sql expr)]))
+                                      (update :edges
+                                              conj
+                                              {:sql sql
+                                               :aliases (into
+                                                          (:aliases expr #{})
+                                                          (:aliases before))
+                                               :input? (boolean (:input?
+                                                                  before))})))
+                                state)
+                       state  (cond-> (assoc-in state
+                                        [:variables v]
+                                        (or before expr))
+                                (and (::estimate? request)
+                                     (= v sample-key)
+                                     (= 1 (count (:sql expr))))
+                                (update-in [:key-columns alias]
+                                           (fnil conj [])
+                                           (first (:sql expr))))]
+                   (if (contains? (:bindings request) v)
+                     (let [_ (require! (not (:floating? expr)))
+                           [sql params]
+                           (literal expr (get-in request [:bindings v]) true)]
+                       (cond-> (-> state
+                                   (update :conditions conj sql)
+                                   (update :params into params))
+                         (not (:nullable? expr))
+                         (update :fixed into (:raw-sql expr))))
+                     state))
+                 (unsupported!)))
+             state
+             (map vector [entity val] expressions))))
+
        state
-       (reduce
-         (fn [{:keys [tables] :as state} {:keys [id kind source-symbol terms]}]
-           (let [optional?      (= :optional kind)
-                 [entity [_ attribute] val] terms
-                 accepted       (views source-symbol)
-                 _              (require! (and accepted
-                                               (= :const (first (second terms)))
-                                               (= 3 (count terms))))
-                 key            [source-symbol
-                                 (if (= :ignore (first entity))
-                                   [:occurrence id]
-                                   entity)]
-                 alias          (or (get-in tables [key :alias])
-                                    (str "r" (count tables)))
-                 columns        (pm/attribute-columns accepted attribute)
-                 _              (require!
-                                  (and (seq columns)
-                                       (or (not optional?)
-                                           (and (contains? tables key)
-                                                (= 1 (count columns))
-                                                (= :var (first val))
-                                                (nil? (get-in accepted
-                                                              [:attributes
-                                                               attribute
-                                                               :reference]))))))
-                 attribute-type (if (= attribute
-                                       (get-in accepted [:identity :attribute]))
-                                  (if (= 1 (count columns))
-                                    (pm/types (get-in accepted
-                                                      [:requirements :columns
-                                                       (first columns) :type]))
-                                    :data)
-                                  (or (get-in accepted
-                                              [:attributes attribute :reference
-                                               :type])
-                                      (get-in accepted
-                                              [:attributes attribute :type])))
-                 expressions    [(expression accepted
-                                             alias
-                                             (pm/key-columns accepted)
-                                             (get-in accepted [:identity :type])
-                                             :ref)
-                                 (assoc (expression
-                                          accepted
-                                          alias
-                                          columns
-                                          attribute-type
-                                          (cond (= :custom
-                                                   (:kind attribute-type))
-                                                :ref
-                                                (> (count columns) 1) :tuple
-                                                :else :scalar))
-                                        :nullable?
-                                        optional?)]
-                 table          {:alias alias
-                                 :source-symbol source-symbol
-                                 :ordinal (get-in tables
-                                                  [key :ordinal]
-                                                  [(source-order source-symbol)
-                                                   (count tables)])
-                                 :accepted accepted
-                                 :columns (into
-                                            (get-in tables [key :columns] #{})
-                                            (concat (pm/key-columns accepted)
-                                                    columns))}
-                 native-spec    (when (= :var (first val))
-                                  (get native-specs (second val)))
-                 state          (if (and native-spec
-                                         (= source-symbol (:source native-spec))
-                                         (= attribute (:attribute native-spec)))
-                                  (do (require!
-                                        (and (= 1 (count columns))
-                                             (#{"text" "varchar"}
-                                              (first (:types (second
-                                                               expressions))))))
-                                      (assoc-in state
-                                        [:native-expressions (second val)]
-                                        {:sql (:raw-sql (second expressions))
-                                         :aliases #{alias}
-                                         :collation (get-in accepted
-                                                            [:requirements
-                                                             :columns
-                                                             (first columns)
-                                                             :collation])}))
-                                  state)
-                 state          (cond-> (assoc-in state [:tables key] table)
-                                  (not optional?)
-                                  (update :conditions
-                                          into
-                                          (map #(str alias
-                                                     "."
-                                                     (jdbc/identifier %)
-                                                     " IS NOT NULL")
-                                               columns)))]
-             (reduce
-               (fn [state [term expr]]
-                 (case (first term)
-                   :ignore state
-                   :const (let [_            (require! (not (:floating? expr)))
-                                [sql params] (literal expr (second term) false)]
-                            (cond-> (-> state
-                                        (update :conditions conj sql)
-                                        (update :params into params))
-                              (not (:nullable? expr))
-                              (update :fixed into (:raw-sql expr))))
-                   :var
-                   (let [v      (second term)
-                         before (get-in state [:variables v])
-                         _      (require! (not (and before
-                                                    (or (:floating? before)
-                                                        (:floating? expr)))))
-                         state  (if before
-                                  (let [sql (equivalent before expr true)]
-                                    (-> state
-                                        (update :conditions conj sql)
-                                        (update :nonnull into (:raw-sql before))
-                                        (update :nonnull into (:raw-sql expr))
-                                        (cond->
-                                          (not (or (:nullable? before)
-                                                   (:nullable? expr)))
-                                          (update :same conj
-                                                  [(:raw-sql before)
-                                                   (:raw-sql expr)]))
-                                        (update :edges
-                                                conj
-                                                {:sql sql
-                                                 :aliases (into
-                                                            (:aliases expr #{})
-                                                            (:aliases before))
-                                                 :input? (boolean (:input?
-                                                                    before))})))
-                                  state)
-                         state  (cond-> (assoc-in state
-                                          [:variables v]
-                                          (or before expr))
-                                  (and (::estimate? request)
-                                       (= v sample-key)
-                                       (= 1 (count (:sql expr))))
-                                  (update-in [:key-columns alias]
-                                             (fnil conj [])
-                                             (first (:sql expr))))]
-                     (if (contains? (:bindings request) v)
-                       (let [_ (require! (not (:floating? expr)))
-                             [sql params]
-                             (literal expr (get-in request [:bindings v]) true)]
-                         (cond-> (-> state
-                                     (update :conditions conj sql)
-                                     (update :params into params))
-                           (not (:nullable? expr))
-                           (update :fixed into (:raw-sql expr))))
-                       state))
-                   (unsupported!)))
-               state
-               (map vector [entity val] expressions))))
-         {:tables (array-map)
-          :nonnull #{}
-          :variables (:variables input {})
-          :conditions (if input ["b.ok"] [])
-          :params (:params input [])}
-         patterns)
+       (reduce add-pattern
+               {:tables (array-map)
+                :nonnull #{}
+                :variables (:variables input {})
+                :conditions (if input ["b.ok"] [])
+                :params (:params input [])}
+               patterns)
 
        state
        (reduce (fn [state {:keys [source-symbol terms]}]
@@ -958,6 +1007,103 @@
                                     " IS NULL")))))
                state
                absences)
+
+       ;; A negation over facts is NOT EXISTS over its own tables. The body
+       ;; joins the outer row through the variables they share, with the
+       ;; same equality the outer joins use.
+       state
+       (reduce
+         (fn [state [k {:keys [clauses]}]]
+           (let [outer (:variables state)
+                 inner (reduce add-pattern
+                               {:tables (array-map)
+                                :prefix (str "n" k "_")
+                                :nonnull #{}
+                                :variables outer
+                                :conditions []
+                                :params []}
+                               (map-indexed #(assoc %2 :id %1 :kind :pattern)
+                                            clauses))
+                 shared (filter #(contains? outer %)
+                                (mapcat #(keep (fn [[tag v]]
+                                                 (when (= :var tag) v))
+                                               (:terms %))
+                                        clauses))]
+             (require! (and (<= 1 (count clauses) 16)
+                            (seq shared)
+                            (not-any? #(:nullable? (outer %)) shared)
+                            (not-any? #(:floating? (outer %)) shared)))
+             (-> state
+                 (update :conditions
+                         conj
+                         (str "NOT EXISTS (SELECT 1 FROM "
+                              (str/join ", "
+                                        (map table-sql
+                                             (vals (:tables inner))))
+                              " WHERE "
+                              (conjunction (:conditions inner))
+                              ")"))
+                 (update :params into (:params inner)))))
+         state
+         (map-indexed vector antis))
+
+       ;; Values a negated body returned: no row may match one. Each column
+       ;; is one array parameter, however many values there are.
+       state
+       (reduce
+         (fn [state [k {:keys [variables tuples]}]]
+           (let [exprs (mapv #(get-in state [:variables %]) variables)
+                 kinds (mapv #(anti-kind (first (:types %))) exprs)]
+             (require! (and (seq variables)
+                            (sequential? tuples)
+                            (<= (count tuples) max-anti-values)
+                            (every? #(and %
+                                          (= :scalar (:shape %))
+                                          (= 1 (count (:raw-sql %)))
+                                          (not (:nullable? %))
+                                          (not (:floating? %)))
+                                    exprs)
+                            (every? some? kinds)))
+             ;; A tuple no column can hold matches no row; core still
+             ;; filters every returned row, so leaving it out is exact.
+             (let [kept   (filterv #(and (= (count %) (count kinds))
+                                         (every? true?
+                                                 (map anti-value? kinds %)))
+                                   tuples)
+                   alias  (str "dtlv_anti" k)
+                   fields (mapv #(str alias ".c" %) (range (count kinds)))]
+               (if (empty? kept)
+                 state
+                 (-> state
+                     (update :conditions
+                             conj
+                             (str "NOT EXISTS (SELECT 1 FROM unnest("
+                                  (str/join ", "
+                                            (map #(str "?::" (:cast %) "[]")
+                                                 kinds))
+                                  ") AS " alias "("
+                                  (str/join ", "
+                                            (map #(str "c" %)
+                                                 (range (count kinds))))
+                                  ") WHERE "
+                                  (conjunction
+                                    (map (fn [field expr kind]
+                                           (str field " = "
+                                                (first (:raw-sql expr))
+                                                (when (= :text (:kind kind))
+                                                  " COLLATE \"C\"")))
+                                         fields exprs kinds))
+                                  ")"))
+                     (update :params
+                             into
+                             (map (fn [i kind]
+                                    (jdbc/untyped
+                                      (anti-array kind
+                                                  (map #(nth % i) kept))))
+                                  (range)
+                                  kinds)))))))
+         state
+         (map-indexed vector anti-values))
 
        variables (decimal-expressions
                    (:variables state)
@@ -1154,7 +1300,7 @@
                        :find (:find request)
                        :with (:with request)
                        :optional? (seq optional-patterns)
-                       :absence? (seq absences)
+                       :absence? (seq (concat absences antis anti-values))
                        :used used
                        :variables variables
                        :native-expressions native-expressions

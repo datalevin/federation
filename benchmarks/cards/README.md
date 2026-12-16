@@ -133,6 +133,10 @@ that completed matched the oracle. "Raised" means the task passed only with
 | c9 only, after fix 14 | `m1` (6 s) | `m6` (35 s), `m24` (100 s) | none |
 | c9 only, with pricing and without per-row reflection | `m1` (4 s) | `m6` (19 s), `m24` (72 s) | none |
 | c9 only, body run once in PostgreSQL | `m1` (0.35 s), `m6` (0.7 s), `m24` (2.0 s) | none | none |
+| `m1`, all tasks, 2026-12-15 | all but b-a1 | b-a1 | none |
+| `m6`, all tasks, 2026-12-15 | all but b-a1 and c11 (rules) | b-a1, c11 (rules) | none |
+| `m24`, all tasks, 2026-12-15 | all but b-a1; p2a 1.6 s as one `DISTINCT` | b-a1 | none |
+| c14, c15 (F10), after the native anti-join and `:having` fixes | `m1`, `m6`, `m24`: c14 0.34, 1.8, 2.2 s; c15 0.6 s | none | none |
 
 Findings for the engine:
 

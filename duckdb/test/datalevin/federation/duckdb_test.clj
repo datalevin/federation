@@ -315,12 +315,15 @@
                   :in '[$s]
                   :where [['$s '?e :word/w '?w] ['$s '?e :word/n '?n]
                           ['$s '?e :word/x '?x] [predicate]]})
-        words  #(set (map first (d/q (q %) source)))]
-    (is (= [#{0 1 2}] (map :covers (steps (q '(> ?n 0)) source))))
+        words  #(set (map first (d/q (q %) source)))
+        ;; A find without the entity runs as one DISTINCT statement; with
+        ;; it, the query runs as fact access, the path these plans check.
+        facts  #(assoc (q %) :find '[?e ?w])]
+    (is (= [#{0 1 2}] (map :covers (steps (facts '(> ?n 0)) source))))
     (is (= #{"apple" "Banana" "APPLE pie" "éclair" "b"} (words '(> ?n 0)))
         "a null attribute removes its row")
     (is (= #{"APPLE pie" "éclair" "b"} (words '(> ?n 3))))
-    (is (= 3 (read-rows (q '(> ?n 3)) source)))
+    (is (= 3 (read-rows (facts '(> ?n 3)) source)))
     (testing "NaN sorts above every double in DuckDB; core decides each row"
       (is (= #{"APPLE pie" "éclair"} (words '(> ?x 3.0))))
       (is (= #{"apple" "Banana"} (words '(< ?x 2.0))))
@@ -328,12 +331,13 @@
           "core's compare equates NaN with every number"))
     (testing "an ASCII cutoff uses binary order despite the column's collation"
       (is (= #{"apple" "Banana" "APPLE pie"} (words '(< ?w "b"))))
-      (is (= 3 (read-rows (q '(< ?w "b")) source))))
+      (is (= 3 (read-rows (facts '(< ?w "b")) source))))
     (testing "LIKE follows a NOCASE collation, and core removes the extra rows"
       (is (= #{"apple"} (words '(like ?w "app%"))))
-      (is (= 2 (read-rows (q '(like ?w "app%")) source))))
+      (is (= 2 (read-rows (facts '(like ?w "app%")) source))))
     (is (= 6.0
-           (get-in (first (steps '[:find ?w :in $s :where [$s ?e :word/w ?w]]
+           (get-in (first (steps '[:find ?e ?w :in $s
+                                   :where [$s ?e :word/w ?w]]
                                  source))
                    [:estimate :rows])))))
 

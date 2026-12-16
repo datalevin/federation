@@ -79,7 +79,8 @@
                (every? #(and (= :aggregate (:kind %))
                              (#{:min :max} (:operator %)))
                        (:find request))
-               (not-any? #(#{:absence :optional} (:kind %)) clauses))
+               (not-any? #(#{:absence :anti :anti-values :optional} (:kind %))
+                         clauses))
       (cond
         (and (some #(let [[[vtag v] [tag xs]] (:args %)]
                       (and (= :in (:operator %))

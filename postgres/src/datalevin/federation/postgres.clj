@@ -405,7 +405,7 @@
                       :else t))
           (clause [c]
                   (case (:kind c)
-                    :boolean (update c :clauses #(mapv clause %))
+                    (:boolean :anti) (update c :clauses #(mapv clause %))
                     :predicate (update c :args #(mapv term %))
                     (:pattern :optional :absence)
                     (update c :terms #(mapv term %))
@@ -780,6 +780,8 @@
                  :read-capabilities #{:snapshot}
                  :datalevin.query.source/native-extrema-relational? true
                  :datalevin.query.source/absence-relational? true
+                 :datalevin.query.source/anti-join-relational? true
+                 :datalevin.query.source/anti-values-relational? true
                  :datalevin.query.source/boolean-filters-relational? true
                  :datalevin.query.source/independent-rows-upper-bound? true
                  :datalevin.query.source/nullable-projections-relational? true

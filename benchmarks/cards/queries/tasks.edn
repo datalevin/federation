@@ -168,6 +168,26 @@
            :where [[$txn ?t :txn/time ?ts] [(>= ?ts ?lo)] [(< ?ts ?hi)]
                    [$txn ?t :txn/user ?pos] [$crm ?c :crm/position ?pos]]}]}
 
+ ;; F10's expectations not covered above: c9 is cards-unused and c13
+ ;; home-and-outlet.
+ {:id :c14 :sql "c14"
+  :question "window transactions whose spelling has no processor entry"
+  :query {:find [?id]
+          :in [$ $txn ?lo ?hi]
+          :where [[$txn ?t :txn/time ?ts] [(>= ?ts ?lo)] [(< ?ts ?hi)]
+                  [$txn ?t :txn/id ?id]
+                  [$txn ?t :txn/merchant-city ?city]
+                  [$txn ?t :txn/merchant-state ?st] [$txn ?t :txn/zip ?z]
+                  (not [?s :spelling/city ?city] [?s :spelling/state ?st]
+                       [?s :spelling/zip ?z] [?s :spelling/source :processor])]}}
+ {:id :c15 :sql "c15"
+  :question "customers whose card count differs from the CRM's"
+  :query {:find [?pos ?n (count ?k)]
+          :in [$ $cards $crm %]
+          :where [(card-owner ?k ?c) [$crm ?c :crm/position ?pos]
+                  [$crm ?c :crm/num-credit-cards ?n]]
+          :having [[(not= (count ?k) ?n)]]}}
+
  ;; Bulk: placed and unplaced transactions, written in any order. Unplaced
  ;; rows use a positive rule, not (not-join [?t] (txn-place ?t ?p)).
  {:id :b-a1 :kind :bulk :sql "b-a1"

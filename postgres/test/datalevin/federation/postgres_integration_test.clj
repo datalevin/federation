@@ -579,7 +579,13 @@
                         :timeout 30000
                         :where [['$p '?e :row/id '?id]
                                 ['$p '?e attribute '?value] [predicate]]}
-            explained  (d/explain {:run? true} q provider)
+            ;; A find without the entity would run as one DISTINCT
+            ;; statement; fact access is the path under test.
+            explained  (d/explain {:run? true} q
+                                  (pg/source accepted
+                                             (-> *profile*
+                                                 (dissoc :fetch-size)
+                                                 (assoc :relational? false))))
             case-label (pr-str [attribute predicate])]
         (is (= (set (d/q q facts)) (set (d/q q provider))) case-label)
         (is (= n (:result-rows explained)) case-label)
@@ -830,8 +836,10 @@
   (let [q        (query '[?id ?title ?amount]
                         '[[$p ?e :order/id ?id] [$p ?e :order/title ?title]
                           [$p ?e :order/amount ?amount]])
-        fused    (d/explain {:run? true} q (source))
-        separate (d/explain {:run? true} q (source {:fusion? false}))
+        ;; Fact access is the path under test, not one DISTINCT statement.
+        fused    (d/explain {:run? true} q (source {:relational? false}))
+        separate (d/explain {:run? true} q (source {:fusion? false
+                                                    :relational? false}))
         steps    (mapcat :steps (:regions fused))
         calls    #(reduce +
                           (map (comp :external-requests :metrics)
@@ -7050,3 +7058,193 @@
     (is (= 60 (count (d/q part sales prices))))
     (is (= [[60]] (vec (d/q (assoc part :find '[(count ?s)])
                             sales prices))))))
+
+(deftest fact-negations-run-as-not-exists
+  ;; Some order SKUs are missing from the catalog, some are retired, and
+  ;; NULLs on both sides are absent facts.
+  (sql! (str "CREATE TABLE " (table "lines")
+             " (id bigint PRIMARY KEY, sku text, qty bigint)"))
+  (sql! (str "CREATE TABLE " (table "catalog")
+             " (id bigint PRIMARY KEY, sku text, status text)"))
+  (sql! (str "INSERT INTO " (table "lines")
+             " SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE 'k' || (i % 9)"
+             " END, i % 3 FROM generate_series(1, 40) i"))
+  (sql! (str "INSERT INTO " (table "catalog")
+             " SELECT i, CASE WHEN i = 5 THEN NULL ELSE 'k' || i END,"
+             " CASE WHEN i % 2 = 0 THEN 'retired' ELSE 'live' END"
+             " FROM generate_series(1, 6) i"))
+  (let [sources (fn [profile]
+                  [(pg/source (accept-relation "lines"
+                                               {:order/sku "sku"
+                                                :order/qty "qty"})
+                              profile)
+                   (pg/source (accept-relation "catalog"
+                                               {:sku/code "sku"
+                                                :sku/status "status"}
+                                               {:relation-id :test/skus
+                                                :identity-attribute :sku/id})
+                              profile)])
+        queries
+        '[{:find  [?e ?v]
+           :in    [$o $k]
+           :where [[$o ?e :order/sku ?v] (not [$k ?x :sku/code ?v])]}
+          {:find  [?e]
+           :in    [$o $k]
+           :where [[$o ?e :order/sku ?v]
+                   (not [$k ?x :sku/code ?v] [$k ?x :sku/status "retired"])]}
+          {:find  [?v]
+           :in    [$o $k]
+           :where [[$o ?e :order/sku ?v] (not [$o ?e :order/qty 0])]}
+          {:find  [(count ?e)]
+           :in    [$o $k]
+           :where [[$o ?e :order/sku ?v] [$o ?e :order/qty ?q]
+                   (not [$k ?x :sku/code ?v] [$k ?x :sku/status ?s])]}]]
+    (doseq [q queries]
+      (let [expected (set (apply d/q q (sources (assoc *profile*
+                                                       :relational? false))))]
+        (is (seq expected) (pr-str q))
+        (is (= expected (set (apply d/q q (sources *profile*)))) (pr-str q))
+        (is (relational-plan? (apply d/explain {:run? true} q
+                                     (sources *profile*)))
+            (pr-str q))))))
+
+(deftest constant-bindings-inside-negations-are-projections
+  ;; Each body of retailer-of binds a constant it never uses, as Song's
+  ;; hierarchy rules do; variables on channel X are the ones no body names.
+  (sql! (str "CREATE TABLE " (table "media")
+             " (id bigint PRIMARY KEY, kind text, channel text)"))
+  (sql! (str "INSERT INTO " (table "media")
+             " SELECT i, CASE WHEN i % 2 = 0 THEN 'R' ELSE 'O' END,"
+             " (ARRAY['A', 'W', 'X'])[1 + i % 3]"
+             " FROM generate_series(1, 30) i"))
+  (let [media    (pg/source (accept-relation "media"
+                                             {:media/kind "kind"
+                                              :media/channel "channel"})
+                            *profile*)
+        rules    '[[(retailer-of ?v ?r) [$m ?v :media/channel "A"]
+                    [(ground "AMAZON") ?r]]
+                   [(retailer-of ?v ?r) [$m ?v :media/channel "W"]
+                    [(ground "WALMART") ?r]]]
+        called   '{:find  [?id]
+                   :in    [$m %]
+                   :where [[$m ?v :media/kind "R"] [$m ?v :row/id ?id]
+                           (not (retailer-of ?v _))]}
+        expanded '{:find  [?id]
+                   :in    [$m]
+                   :where [[$m ?v :media/kind "R"] [$m ?v :row/id ?id]
+                           (not [$m ?v :media/channel "A"]
+                                [(ground "AMAZON") ?r])
+                           (not [$m ?v :media/channel "W"]
+                                [(ground "WALMART") ?r])]}
+        ids      #(set (map first %))]
+    (is (= #{2 8 14 20 26} (ids (d/q called media rules))))
+    (is (= #{2 8 14 20 26} (ids (d/q expanded media))))))
+
+(deftest functions-inside-negations-evaluate-as-natively
+  ;; Values have gaps, a zero divisor and the largest long, so lookups by
+  ;; computed keys both find and miss, and some calls throw.
+  (sql! (str "CREATE TABLE " (table "nums")
+             " (id bigint PRIMARY KEY, n bigint, m bigint)"))
+  (sql! (str "INSERT INTO " (table "nums") " VALUES"
+             " (1, 0, 2), (2, 1, 2), (3, 2, 4), (4, 4, 4), (5, 5, NULL),"
+             " (6, 7, 9223372036854775807), (7, NULL, 3), (8, 3, 4)"))
+  (let [rows  [[1 0 2] [2 1 2] [3 2 4] [4 4 4] [5 5 nil]
+               [6 7 Long/MAX_VALUE] [7 nil 3] [8 3 4]]
+        conn  (d/create-conn nil)
+        _     (d/transact! conn (for [[id n m] rows]
+                                  (cond-> {:db/id (- id) :row/id id}
+                                    n (assoc :num/n n)
+                                    m (assoc :num/m m))))
+        eager (d/db conn)
+        nums  (pg/source (accept-relation "nums" {:num/n "n" :num/m "m"})
+                         *profile*)
+        ;; Natively an ArithmeticException; through a source, its error.
+        run   #(try (set (d/q %1 %2))
+                    (catch ArithmeticException _ :arithmetic)
+                    (catch clojure.lang.ExceptionInfo e
+                      (if (= :query-source/arithmetic (:error (ex-data e)))
+                        :arithmetic
+                        (throw e))))
+        [successor chained pair divisor overflow lookup]
+        '[[:find ?n :in $s
+           :where [$s ?e :num/n ?n]
+           (not [(+ ?n 1) ?k] [$s ?x :num/n ?k])]
+          [:find ?n :in $s
+           :where [$s ?e :num/n ?n]
+           (not [(* ?n 2) ?d] [(- ?d 1) ?k] [$s ?x :num/n ?k])]
+          [:find ?n ?m :in $s
+           :where [$s ?e :num/n ?n] [$s ?e :num/m ?m]
+           (not [(tuple ?n ?m) ?k] [(contains? #{[1 2] [4 4]} ?k)])]
+          [:find ?n :in $s
+           :where [$s ?e :num/n ?n]
+           (not [(quot 12 ?n) ?q] [(> ?q 3)])]
+          [:find ?m :in $s
+           :where [$s ?e :num/m ?m]
+           (not [(+ ?m 1) ?k] [$s ?x :num/n ?k])]
+          [:find ?m :in $s
+           :where [$s ?e :num/m ?m] [(< ?m 100)]
+           (not [(- ?m 1) ?k] [$s ?x :num/n ?k] [(quot ?k 2) ?h]
+                [(= ?h 1)])]]]
+    (doseq [q [successor chained pair divisor overflow lookup]]
+      (is (= (run q eager) (run q nums)) (pr-str q)))
+    ;; Answers, not two errors, where the calls cannot throw.
+    (is (= #{[5] [7]} (run successor nums)))
+    (is (set? (run chained nums)))
+    (is (= #{[0 2] [2 4] [3 4] [7 Long/MAX_VALUE]} (run pair nums)))
+    (is (set? (run lookup nums)))
+    ;; A zero divisor and an overflowing sum throw, as they do natively.
+    (is (= :arithmetic (run divisor nums)))
+    (is (= :arithmetic (run overflow nums)))))
+
+(deftest having-compares-aggregates-with-grouping-values
+  ;; Each owner declares a card count; owners 2 and 4 declare a wrong one.
+  (sql! (str "CREATE TABLE " (table "owners")
+             " (id bigint PRIMARY KEY, declared bigint)"))
+  (sql! (str "CREATE TABLE " (table "owned")
+             " (id bigint PRIMARY KEY, owner bigint)"))
+  (sql! (str "INSERT INTO " (table "owners")
+             " VALUES (1, 1), (2, 3), (3, 2), (4, 1)"))
+  (sql! (str "INSERT INTO " (table "owned")
+             " VALUES (1, 1), (2, 2), (3, 3), (4, 3), (5, 4), (6, 4)"))
+  (let [owners (pg/source (accept-relation "owners"
+                                           {:owner/declared "declared"})
+                          *profile*)
+        owned  (pg/source (accept-relation "owned" {:owned/owner "owner"}
+                                           {:relation-id :test/owned
+                                            :identity-attribute :owned/id})
+                          *profile*)
+        q      '{:find   [?o ?n (count ?k)]
+                 :in     [$o $k]
+                 :where  [[$o ?c :row/id ?o] [$o ?c :owner/declared ?n]
+                          [$k ?k :owned/owner ?o]]
+                 :having [[(not= (count ?k) ?n)]]}]
+    (is (= #{[2 3 1] [4 1 2]} (set (d/q q owners owned))))))
+
+(deftest native-negations-exclude-their-values-in-sql
+  ;; The native body holds spellings with quotes and backslashes, and a
+  ;; code of the wrong type, which matches no bigint and excludes nothing.
+  (sql! (str "CREATE TABLE " (table "visits")
+             " (id bigint PRIMARY KEY, city text NOT NULL,"
+             " code bigint NOT NULL)"))
+  (sql! (str "INSERT INTO " (table "visits") " VALUES"
+             " (1, 'a\"b', 1), (2, 'c\\d', 2), (3, 'plain', 3),"
+             " (4, 'plain', 4), (5, 'other', 1), (6, 'x', 7)"))
+  (let [conn   (d/create-conn nil)
+        _      (d/transact! conn [{:ref/city "a\"b" :ref/code 1}
+                                  {:ref/city "c\\d" :ref/code 2}
+                                  {:ref/city "plain" :ref/code 3}
+                                  {:ref/city "x" :ref/code "7"}])
+        native (d/db conn)
+        visits (pg/source (accept-relation "visits"
+                                           {:visit/city "city"
+                                            :visit/code "code"})
+                          *profile*)
+        q      '{:find  [?id]
+                 :in    [$ $v]
+                 :where [[$v ?e :row/id ?id] [$v ?e :visit/city ?c]
+                         [$v ?e :visit/code ?k]
+                         (not [?r :ref/city ?c] [?r :ref/code ?k])]}]
+    (is (= #{[4] [5] [6]} (set (d/q q native visits))))
+    ;; Only the survivors leave PostgreSQL.
+    (is (= 3 (read-rows (d/explain {:run? true} q native visits))))
+    (d/close conn)))
