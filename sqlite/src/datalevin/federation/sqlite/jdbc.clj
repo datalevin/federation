@@ -10,7 +10,7 @@
     StandardCharsets]
    [java.sql ResultSet]
    [java.util Locale]
-   [org.sqlite JDBC SQLiteConfig]))
+   [org.sqlite JDBC SQLiteConfig SQLiteConnection SQLiteLimits]))
 
 (set! *warn-on-reflection* true)
 
@@ -22,6 +22,13 @@
                  (.enableLoadExtension false))
         uri    (.toASCIIString (.toURI (io/file path)))]
     (.connect (JDBC.) (str "jdbc:sqlite:" uri) (.toProperties config))))
+
+(defn- like-pattern-limit
+  "Read the connection's current byte limit without changing it."
+  [^SQLiteConnection connection]
+  (.limit (.getDatabase connection)
+          (.getId SQLiteLimits/SQLITE_LIMIT_LIKE_PATTERN_LENGTH)
+          -1))
 
 (def ^:private encodings
   {"UTF-8" StandardCharsets/UTF_8
@@ -217,6 +224,7 @@
    :filter-types #{:long :string :bytes :double}
    :catalog-keys [:encoding :strict? :rowid-key?]
    :connect! connect!
+   :like-pattern-limit like-pattern-limit
    :catalog! catalog!
    :projection projection
    :scalar scalar

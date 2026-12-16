@@ -782,6 +782,7 @@
                  :datalevin.query.source/absence-relational? true
                  :datalevin.query.source/anti-join-relational? true
                  :datalevin.query.source/anti-values-relational? true
+                 :datalevin.query.source/values-relational? true
                  :datalevin.query.source/boolean-filters-relational? true
                  :datalevin.query.source/independent-rows-upper-bound? true
                  :datalevin.query.source/nullable-projections-relational? true

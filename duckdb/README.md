@@ -76,16 +76,23 @@ with a native database, include both in `:in` and bind a common business key.
   query clauses. Join planning uses the row count from DuckDB's catalog. A dependent lookup issues
   one prepared query for up to 256 keys. `d/explain` reports the selected access and actual
   cursor work with `{:run? true}`.
-- `:max-row-bytes` defaults to 16 KiB and bounds each selected `VARCHAR` value
-  before JDBC decodes it. Use `:query-source :limits` for the Datalevin batch,
+- `:max-row-bytes` defaults to 16 KiB and bounds the UTF-8 byte length of each
+  selected `VARCHAR` value. Aggregates check contributing values even when
+  the result contains only numbers. Use `:query-source :limits` for the batch,
   retained-memory, and request budgets. The request budget covers acquisition
   and statements. DuckDB manages its own native execution memory.
 - Queries on one file share a read-only DuckDB instance, and each query reads
   from its own connection and snapshot. The instance stays open for `:idle-ms`
-  (default 5000) after the last query ends; `0` closes it at once. While it is
-  open, its shared file lock keeps writers out, in this process and in others,
-  so cached reads are never stale. Call `(duckdb/release! profile)` before
-  writing to the file. An instance in use closes when its last query ends.
+  (default 5000) after the last query ends. Use `0` to close it at once.
+  Call `(duckdb/release! profile)` before writing to the locked file.
+  An instance in use closes when its last query ends.
+- The adapter checks file identity before reusing an instance. If you
+  atomically replace the file at the same path, the next query reopens it.
+  If the old instance still has active readers, they keep their snapshots.
+  New queries fail with `:query-source/snapshot-lost` until those readers
+  finish. Retry after they close. Use one path for the database and close
+  any other DuckDB handles before replacement. On filesystems without file
+  keys, the adapter disables idle caching and allows one session at a time.
 
 Run the DuckDB integration tests against temporary local files.
 

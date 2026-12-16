@@ -605,6 +605,17 @@
     :uuid (uuid? x)
     :bool (boolean? x)))
 
+(defn- certain-value?
+  "Whether Datalevin's equality of x with this column's values is known:
+  either x is a value of the column's kind, or it can equal none of them."
+  [{:keys [kind]} x]
+  (case kind
+    :text (or (string? x) (not (instance? CharSequence x)))
+    :long (or (instance? Long x)
+              (not (or (number? x) (instance? Character x))))
+    :uuid true
+    :bool true))
+
 (defn- anti-array
   "A PostgreSQL array literal of the values."
   [{:keys [kind]} values]
@@ -808,12 +819,14 @@
        absences (filterv #(= :absence (:kind %)) (:clauses request))
        antis (filterv #(= :anti (:kind %)) (:clauses request))
        anti-values (filterv #(= :anti-values (:kind %)) (:clauses request))
+       values (filterv #(= :values (:kind %)) (:clauses request))
        _ (require! (= (count (:clauses request))
                       (+ (count patterns)
                          (count predicates)
                          (count absences)
                          (count antis)
-                         (count anti-values))))
+                         (count anti-values)
+                         (count values))))
        sample-key (:datalevin.query.source/fanout-key request)
        carrier (:datalevin.query.source/integer-reference-key request)
        native-specs (:datalevin.query.source/native-extrema request)
@@ -1105,6 +1118,70 @@
          state
          (map-indexed vector anti-values))
 
+       ;; Key values outside which no row joins the rest of the query: keep
+       ;; the rows that equal one. Rows outside them may stay, so when a
+       ;; column or a value's equality with it is uncertain, the statement
+       ;; stays unnarrowed. A value of another kind equals no row.
+       state
+       (reduce
+         (fn [state [k {:keys [variables tuples]}]]
+           (let [exprs (mapv #(get-in state [:variables %]) variables)
+                 kinds  (mapv #(anti-kind (first (:types %))) exprs)
+                 valid? (and (seq variables)
+                             (sequential? tuples)
+                             (<= (count tuples) max-anti-values)
+                             (every? #(and %
+                                           (= :scalar (:shape %))
+                                           (= 1 (count (:raw-sql %)))
+                                           (not (:nullable? %))
+                                           (not (:floating? %)))
+                                     exprs)
+                             (every? some? kinds)
+                             (every? #(and (= (count %) (count kinds))
+                                           (every? true?
+                                                   (map certain-value? kinds
+                                                        %)))
+                                     tuples))
+                 kept   (when valid?
+                          (filterv #(every? true? (map anti-value? kinds %))
+                                   tuples))
+                 alias  (str "dtlv_values" k)
+                 fields (mapv #(str alias ".c" %) (range (count kinds)))]
+             (cond
+               (not valid?) state
+               (empty? kept) (update state :conditions conj "FALSE")
+               :else
+               (-> state
+                   (update :conditions
+                           conj
+                           (str "EXISTS (SELECT 1 FROM unnest("
+                                (str/join ", "
+                                          (map #(str "?::" (:cast %) "[]")
+                                               kinds))
+                                ") AS " alias "("
+                                (str/join ", "
+                                          (map #(str "c" %)
+                                               (range (count kinds))))
+                                ") WHERE "
+                                (conjunction
+                                  (map (fn [field expr kind]
+                                         (str field " = "
+                                              (first (:raw-sql expr))
+                                              (when (= :text (:kind kind))
+                                                " COLLATE \"C\"")))
+                                       fields exprs kinds))
+                                ")"))
+                   (update :params
+                           into
+                           (map (fn [i kind]
+                                  (jdbc/untyped
+                                    (anti-array kind
+                                                (map #(nth % i) kept))))
+                                (range)
+                                kinds))))))
+         state
+         (map-indexed vector values))
+
        variables (decimal-expressions
                    (:variables state)
                    (:datalevin.query.source/decimal-expressions request))
@@ -1300,7 +1377,8 @@
                        :find (:find request)
                        :with (:with request)
                        :optional? (seq optional-patterns)
-                       :absence? (seq (concat absences antis anti-values))
+                       :absence? (seq (concat absences antis anti-values
+                                              values))
                        :used used
                        :variables variables
                        :native-expressions native-expressions

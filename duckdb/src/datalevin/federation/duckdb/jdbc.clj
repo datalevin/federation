@@ -4,6 +4,8 @@
    [clojure.string :as str]
    [datalevin.federation.sql.jdbc :as jdbc])
   (:import
+   [java.io File IOException]
+   [java.nio.file Files LinkOption]
    [java.sql ResultSet]
    [java.util Properties UUID]
    [java.util.concurrent ScheduledFuture ScheduledThreadPoolExecutor
@@ -22,9 +24,8 @@
 
 ;; Opening a database file costs milliseconds of catalog loading and discards
 ;; DuckDB's buffer cache, so sessions duplicate connections from one read-only
-;; instance per file. The instance holds a shared file lock: no writer can
-;; change the file while it is open, so a cached instance never reads stale
-;; data, and writers wait until it is released.
+;; instance per file. Its lock protects the opened file, but another file
+;; can replace it at the same path.
 (defonce ^:private instances (atom {}))
 (def ^:private instance-lock (Object.))
 
@@ -47,20 +48,53 @@
     (swap! instances dissoc path)
     (jdbc/close! root)))
 
+(defn- file-key
+  [^String path]
+  (try
+    (Files/getAttribute (.toPath (File. path))
+                        "basic:fileKey"
+                        (make-array LinkOption 0))
+    (catch IOException _
+      (jdbc/fail! :query-source/snapshot-lost :acquisition))))
+
+(defn- current-instance!
+  [path]
+  ;; Callers hold instance-lock. DuckDB may itself reuse an open database
+  ;; by path, so the old instance must drain before we open its replacement.
+  (let [key    (file-key path)
+        cached (get @instances path)]
+    (cond
+      (and (some? key)
+           (= key (:file-key cached)))
+      cached
+
+      (and cached
+           (pos? (long (:sessions cached))))
+      (do
+        (swap! instances assoc-in [path :released?] true)
+        (jdbc/fail! :query-source/snapshot-lost :acquisition))
+
+      :else
+      (do
+        (when cached (close-instance! path))
+        (let [root (open-instance path)]
+          (try
+            ;; Do not publish a root if the path changed during open.
+            (when-not (= key (file-key path))
+              (jdbc/fail! :query-source/snapshot-lost :acquisition))
+            {:root root :file-key key :sessions 0 :released? (nil? key)}
+            (catch Throwable e
+              (jdbc/close! root)
+              (throw e))))))))
+
 (defn- connect!
   [{:keys [path]}]
   (locking instance-lock
     (let [{:keys [^DuckDBConnection root sessions ^ScheduledFuture timer]
-           :or {sessions 0}}
-          (get @instances path)
-
-          root (or root (open-instance path))]
+           :as instance}
+          (current-instance! path)]
       (when timer (.cancel timer false))
-      (swap! instances update
-        path
-        #(-> %
-             (dissoc :timer)
-             (assoc :root root :sessions sessions)))
+      (swap! instances assoc path (dissoc instance :timer))
       (try (let [connection (.duplicate root)]
              (swap! instances assoc-in [path :sessions] (inc (long sessions)))
              connection)

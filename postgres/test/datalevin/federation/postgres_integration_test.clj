@@ -6306,6 +6306,104 @@
       (is (zero? (:live-sessions (pg/statistics provider))))
       (finally (d/close conn) (u/delete-files path)))))
 
+(deftest presence-bodies-read-the-relation-once
+  ;; The bodies differ only in whether a transaction has a zip. One grouped
+  ;; statement reads both, the zip or NULL, and each body's rest of the
+  ;; query joins its share of the groups. Users 0 to 5 have a CRM record.
+  ;; After the whole query runs out of memory, the rest of the query first
+  ;; finds the keys it can join, and the statement returns only those.
+  (sql! (str "CREATE TABLE "
+             (table "txn")
+             " (id bigint PRIMARY KEY, ts timestamp, city text, state text,"
+             " zip text, usr bigint)"))
+  (sql! (str "INSERT INTO "
+             (table "txn")
+             " SELECT i, timestamp '2024-01-01' + (i % 40) * interval '1 day',"
+             " 'city' || (i % 20), 'S' || (i % 4),"
+             " CASE WHEN i % 5 = 0 THEN NULL ELSE lpad((i % 20)::text, 5, '0')"
+             " END, i % 7 FROM generate_series(1,20000) i"))
+  (sql! (str "ANALYZE " (table "txn")))
+  (sql! (str "CREATE TABLE " (table "crm")
+             " (id bigint PRIMARY KEY, pos bigint NOT NULL,"
+             " region text NOT NULL)"))
+  (sql! (str "INSERT INTO " (table "crm")
+             " SELECT u, u, 'R' || (u % 2) FROM generate_series(0,5) u"))
+  (let [path     (u/tmp-dir (str "federation-postgres-fused-" (random-uuid)))
+        conn     (d/get-conn path
+                             {:spelling/city {:db/valueType :db.type/string}
+                              :spelling/state {:db/valueType :db.type/string}
+                              :spelling/zip {:db/valueType :db.type/string}
+                              :spelling/place {:db/valueType :db.type/string}}
+                             {:background-sampling? false})
+        provider (pg/source (accept-relation "txn"
+                                             {:txn/time "ts"
+                                              :txn/city "city"
+                                              :txn/state "state"
+                                              :txn/zip "zip"
+                                              :txn/user "usr"})
+                            *profile*)
+        crm      (pg/source (accept-relation "crm"
+                                             {:crm/position "pos"
+                                              :crm/region "region"}
+                                             {:relation-id :test/crm
+                                              :identity-attribute :crm/id})
+                            (assoc *profile* :compute-context-id :test/crm))
+        rules    '[[(txn-place ?t ?p)
+                    [$txn ?t :txn/city ?c] [$txn ?t :txn/state ?st]
+                    [$txn ?t :txn/zip ?z] [?s :spelling/city ?c]
+                    [?s :spelling/state ?st] [?s :spelling/zip ?z]
+                    [?s :spelling/place ?p]]
+                   [(txn-place ?t ?p)
+                    [$txn ?t :txn/city ?c] [$txn ?t :txn/state ?st]
+                    (not [$txn ?t :txn/zip _]) [?s :spelling/city ?c]
+                    [?s :spelling/state ?st] (not [?s :spelling/zip _])
+                    [?s :spelling/place ?p]]]
+        q        '[:find ?p ?region (count ?t)
+                   :in $ $txn $crm % ?lo ?hi
+                   :where [$txn ?t :txn/time ?ts] [(>= ?ts ?lo)] [(< ?ts ?hi)]
+                   [$txn ?t :txn/user ?u] [$crm ?c :crm/position ?u]
+                   [$crm ?c :crm/region ?region]
+                   (txn-place ?t ?p)]
+        lo       (LocalDateTime/parse "2024-01-01T00:00")
+        hi       (LocalDateTime/parse "2024-01-31T00:00")
+        ;; Spelling c covers city c and state c % 4; even ones carry a zip.
+        expected (frequencies
+                   (for [i     (range 1 20001)
+                         :when (< (mod i 40) 30)
+                         :let  [c (mod i 20)
+                                u (mod i 7)]
+                         :when (if (zero? (mod i 5)) (odd? c) (even? c))
+                         :when (< u 6)]
+                     [(str "place" (mod c 3)) (str "R" (mod u 2))]))]
+    (try
+      (d/transact! conn
+                   (vec (for [i (range 20)]
+                          (cond-> {:spelling/city (str "city" i)
+                                   :spelling/state (str "S" (mod i 4))
+                                   :spelling/place (str "place" (mod i 3))}
+                            (even? i) (assoc :spelling/zip
+                                             (format "%05d" i))))))
+      (let [args   [(d/db conn) provider crm rules lo hi]
+            rows   (set (map (fn [[k n]] (conj k n)) expected))
+            ;; Too small for the whole join's rows, so the bodies split.
+            small  (assoc (query-map q)
+                          :query-source
+                          {:limits {:retained-bytes (* 16 1024 1024)}})
+            whole  (assoc-in small [:query-source :planning :pre-aggregate?]
+                             false)
+            plan   (apply d/explain {:run? true} small args)]
+        (is (seq expected))
+        (is (= rows (set (apply d/q q args))))
+        (is (= rows (set (apply d/q small args))))
+        (is (= :query-source/limit (category #(apply d/q whole args))))
+        ;; The rest joins 10 spellings with a zip and 10 without, each with
+        ;; the 6 CRM users: the statement keeps only their (city, state,
+        ;; user) groups.
+        (is (= [{:present 0 :absent 1 :at 2 :key-values 120}]
+               (get-in plan [:pre-aggregate :fused]))))
+      (is (zero? (:live-sessions (pg/statistics provider))))
+      (finally (d/close conn) (u/delete-files path)))))
+
 (deftest unions-mix-fragments-with-whole-relational-branches
   ;; The first body joins native spellings and runs as a fragment. The second
   ;; reads the transactions only, so it has no native join key and runs as
@@ -6513,7 +6611,8 @@
                (set (apply d/q
                            (assoc q :where
                                   (into (pop (:where q))
-                                        [(apply list 'not-join '[?k] body)]))
+                                        [(apply list 'not-join
+                                                '[?k ?lo ?hi] body)]))
                            args))))
         ;; A second negation keeps the ordinary plan, with the same rows.
         (is (= (set (remove #(= "r3" (first %)) (expected 10 14)))
@@ -7107,6 +7206,15 @@
         (is (relational-plan? (apply d/explain {:run? true} q
                                      (sources *profile*)))
             (pr-str q))))))
+
+(deftest not-exists-keeps-shadowed-inputs-private
+  (let [q '[:find ?n :in $s ?v
+            :where [$s ?id :order/id ?n]
+            (not-join [?id] [$s ?id :order/owner ?v]
+                            [$s ?id :order/status "paid"])]]
+    (is (= #{[3]} (set (d/q q (source {:relational? false}) 8))))
+    (is (= #{[3]} (set (d/q q (source) 8))))
+    (is (relational-plan? (d/explain {:run? true} q (source) 8)))))
 
 (deftest constant-bindings-inside-negations-are-projections
   ;; Each body of retailer-of binds a constant it never uses, as Song's

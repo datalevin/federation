@@ -100,6 +100,10 @@
          :precisions [(precision (:sql-type (get columns column)))]
          :columns [column]}))))
 
+(defn- string-fields
+  [{:keys [sql types]}]
+  (keep (fn [[field t]] (when (= :string t) field)) (map vector sql types)))
+
 (def ^:private equality-types #{:long :string :boolean :uuid :bigdec})
 
 (defn- same-domain?
@@ -422,9 +426,15 @@
                                  {:alias (str "r" (count tables))
                                   :accepted accepted
                                   :fingerprint (:definition-fingerprint d)})
+                    ;; Fact access reads the key only for a named entity
+                    ;; or an identity attribute, but always reads the value.
+                    kexpr    (when-not (= :ignore (first entity))
+                               (key-expression hooks table))
                     vexpr    (value-expression hooks table attribute)
                     state    (-> state
                                  (assoc-in [:tables k] table)
+                                 (update :strings into (string-fields kexpr))
+                                 (update :strings into (string-fields vexpr))
                                  (update :conditions
                                          into
                                          (map #(str (:alias table)
@@ -460,9 +470,10 @@
                                state))
                       (unsupported!)))
                   state
-                  [[entity (key-expression hooks table)]
+                  [[entity kexpr]
                    [val (dissoc vexpr :columns)]])))
-            {:tables (array-map) :variables {} :conditions [] :params []}
+            {:tables (array-map) :variables {} :conditions [] :params []
+             :strings (sorted-set)}
             patterns)
 
           variables (:variables state)
@@ -519,20 +530,27 @@
                                      (:find request)
                                      outputs
                                      columns))))
-          output-fields
-          (mapv #(str "o" %) (range (reduce + (map #(count (:sql %)) outputs))))
-
           grouping (vec (mapcat (fn [{:keys [kind variable]}]
                                   (when (= :variable kind) (fields variable)))
                           (:find request)))
           tables (vals (:tables state))
+          ;; A hidden input can differ between rows with the same find and
+          ;; with values. Fold the flag over each witness, then over each
+          ;; group, so it never changes which rows are distinct.
+          oversized
+          (when-let [strings (seq (:strings state))]
+            (str/join " OR "
+                      (map #(str ((:bytes hooks) %) " > " (long max-row-bytes))
+                           strings)))
           matched
-          (str "SELECT DISTINCT " (str/join ", "
-                                            (mapcat (fn [v]
-                                                      (map #(str %1 " AS " %2)
-                                                           (:sql (variables v))
-                                                           (fields v)))
-                                              used))
+          (str "SELECT " (when-not oversized "DISTINCT ")
+               (str/join ", "
+                         (mapcat (fn [v]
+                                   (map #(str %1 " AS " %2)
+                                        (:sql (variables v))
+                                        (fields v)))
+                                 used))
+               (when oversized (str ", bool_or(" oversized ") AS oversized"))
                " FROM " (str/join ", "
                                   (map #(str (jdbc/relation
                                                (get-in %
@@ -542,43 +560,22 @@
                                              (:alias %))
                                        tables))
                " WHERE " (conjunction (into (:conditions state)
-                                            (map first filters))))
+                                            (map first filters)))
+               (when oversized " GROUP BY ALL"))
 
           result (str "SELECT "
-                      (str/join ", "
-                                (map #(str %1 " AS " %2)
-                                     (mapcat :sql outputs)
-                                     output-fields))
+                      (cond (nil? oversized) "FALSE"
+                            aggregate?       "bool_or(oversized)"
+                            :else            "oversized")
+                      ", " (str/join ", " (mapcat :sql outputs))
                       " FROM matched"
                       (when (and aggregate?
                                  (seq grouping))
                         (str " GROUP BY " (str/join ", " grouping)))
                       (when aggregate? " HAVING count(*) > 0"))
-          ;; Only returned strings cross the wire; their size is bounded.
-          strings (keep (fn [[field t]] (when (= :string t) field))
-                        (map vector
-                             output-fields
-                             (mapcat #(get-in % [:layout :types]) outputs)))
-          oversized (if (seq strings)
-                      (str/join " OR "
-                                (map #(str "COALESCE("
-                                           ((:bytes hooks) %)
-                                           " > "
-                                           (long max-row-bytes)
-                                           ", FALSE)")
-                                     strings))
-                      "FALSE")
           params (into (:params state) (mapcat second) filters)]
       (require! (<= (count params) 32767))
-      {:sql (str "WITH matched AS ("
-                 matched
-                 "), result AS ("
-                 result
-                 ") SELECT "
-                 oversized
-                 ", "
-                 (str/join ", " output-fields)
-                 " FROM result")
+      {:sql (str "WITH matched AS (" matched ") " result)
        :params params
        :fingerprints (into (sorted-set) (map :fingerprint) tables)
        :layout (mapv :layout outputs)})

@@ -5,12 +5,14 @@
    [datalevin.core :as d]
    [datalevin.federation.entity-ref :as ref]
    [datalevin.federation.numeric-aggregates :as numeric]
+   [datalevin.federation.sql :as sql]
    [datalevin.federation.sql.jdbc :as jdbc]
    [datalevin.federation.sqlite :as sqlite]
    [datalevin.federation.sqlite.jdbc :as transport]
    [datalevin.util :as u])
   (:import
-   [java.sql DriverManager SQLException]))
+   [java.sql DriverManager SQLException]
+   [org.sqlite SQLiteConnection SQLiteLimits]))
 
 (require '[datalevin.query.source :as spi]
          '[datalevin.query.source.batch :as batch]
@@ -524,6 +526,39 @@
     (testing "SQLite LIKE ignores case, so core removes its extra rows"
       (is (= #{"apple"} (words '(like ?w "app%"))))
       (is (= 2 (second (pushed '(like ?w "app%"))))))))
+
+(deftest like-prefilters-respect-sqlite-pattern-bytes
+  (sql! "INSERT INTO orders (id, title) VALUES (4, 'éclair')")
+  (let [source (sqlite/source (orders) *profile*)
+        wild   (.repeat "%" 50000)
+        all    #{["Ada"] ["Grace"] ["éclair"]}]
+    (doseq [[pattern pushed? expected]
+            [[wild true all]
+             [(str wild "%") false all]
+             [(str wild "!") true all]
+             [(str "é" (.repeat "%" 49998)) true #{["éclair"]}]
+             [(str "é" (.repeat "%" 49999)) false #{["éclair"]}]]]
+      (let [q {:find  '[?title]
+               :in    '[$s]
+               :where [['$s '?e :order/title '?title]
+                       [(list 'like '?title pattern)]]}]
+        (is (= pushed? (boolean (some (comp seq :prefilters)
+                                      (steps q source)))))
+        (is (= expected (d/q q source)))))))
+
+(deftest like-prefilters-honor-a-lower-connection-limit
+  (let [connect! (:connect! transport/engine)
+        engine   (assoc transport/engine :connect!
+                        (fn [profile]
+                          (doto ^SQLiteConnection (connect! profile)
+                            (.setLimit
+                              SQLiteLimits/SQLITE_LIMIT_LIKE_PATTERN_LENGTH
+                              3))))
+        source   (sql/source engine (orders) *profile*)
+        query    '[:find ?title :in $s :where [$s ?e :order/title ?title]
+                   [(like ?title "Ada%")]]]
+    (is (empty? (mapcat :prefilters (steps query source))))
+    (is (= #{["Ada"]} (d/q query source)))))
 
 (deftest like-prefilters-keep-reversed-and-nul-matches
   ;; (like "Ada" ?pat) is not reversible by swapping the operator: the

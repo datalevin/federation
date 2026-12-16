@@ -173,6 +173,12 @@ integers within their column's range, and uuids and booleans exactly; a
 value no column can hold is left to Datalevin's own check. Other supported
 shapes run in Datalevin.
 
+When Datalevin aggregates a relation's part first and the rest of the query
+knows which key values it can join, the grouped statement keeps only those
+groups with `EXISTS` over the same array parameters. A key value whose
+equality with the column is uncertain, such as a `BigInt` for a `bigint`
+column, keeps the statement unnarrowed; one of another kind matches no row.
+
 To keep a row with a missing value, bind `nil` explicitly. Use
 `:ignore-nil-extrema` when selected `min` or `max` aggregates should ignore nil
 inputs and return nil for an all-null group:

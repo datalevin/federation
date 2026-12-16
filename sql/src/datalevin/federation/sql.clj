@@ -13,6 +13,7 @@
    [datalevin.query.source.value :as value])
   (:import
    [java.lang AutoCloseable]
+   [java.nio.charset StandardCharsets]
    [java.sql ResultSet]
    [java.util UUID]
    [datalevin.utl QueryKey$KeyMap]))
@@ -162,6 +163,15 @@
 (def ^:private comparisons {:< "<" :<= "<=" :> ">" :>= ">=" := "="})
 (def ^:private reversed {:< :> :<= :>= :> :< :>= :<= := := :in :in})
 
+(defn- fits-utf8?
+  "Each UTF-16 code unit takes at most three UTF-8 bytes. Only encode
+  patterns close enough to the limit that their contents matter."
+  [^String pattern ^long limit]
+  (let [n (.length pattern)]
+    (or (<= (* 3 n) limit)
+        (and (<= n limit)
+             (<= (alength (.getBytes pattern StandardCharsets/UTF_8)) limit)))))
+
 (defn- prefilter
   "A SQL condition selecting at least the rows whose column value satisfies
   `value operator x`, as [sql params], or nil when none is established.
@@ -209,9 +219,10 @@
       :like (when (= :string type)
               (when-let [p (rel/like-pattern x)]
                 (if (= :sqlite (:provider engine))
-                  [(str "(" c " LIKE ? ESCAPE '!'"
-                        " OR instr(" c ", char(0)) > 0)")
-                   [p]]
+                  (when (fits-utf8? p (:max-like-pattern-bytes engine))
+                    [(str "(" c " LIKE ? ESCAPE '!'"
+                          " OR instr(" c ", char(0)) > 0)")
+                     [p]])
                   [(str c " LIKE ? ESCAPE '!'") [p]])))
       nil)))
 
@@ -963,6 +974,11 @@
                                                         limiter)]
                            (jdbc/connect! engine profile))
             _            (swap! opened assoc :connection connection)
+            engine       (if-let [limit (:like-pattern-limit engine)]
+                           (assoc engine :max-like-pattern-bytes
+                                  (jdbc/call! nil :acquisition
+                                              #(limit connection)))
+                           engine)
             registration (spi/register-cancel! control
                                                (fn [_]
                                                  (jdbc/interrupt! active)))
@@ -984,7 +1000,9 @@
               (verify! context requirements))))
         (jdbc/check! context)
         (->Session
-          (statistics! engine context views)
+          (if (false? (:datalevin.query.source/estimates? request))
+            views
+            (statistics! engine context views))
           request
           context
           (merge (select-keys owner [:source-instance-id :compute-context-id])
@@ -1067,7 +1085,7 @@
               :explain {:label (str (:label engine)
                                     (when (< 1 (count infos)) " fused")
                                     " table access")}}))
-         (plans engine descriptor request))})))
+         (plans (:engine context) descriptor request))})))
 
 (defn source
   "Reopen an accepted table mapping without I/O."

@@ -11,6 +11,7 @@
    [datalevin.federation.numeric-aggregates :as numeric]
    [datalevin.util :as u])
   (:import
+   [java.nio.file CopyOption Files StandardCopyOption]
    [java.sql DriverManager SQLException]))
 
 (def ^:dynamic *profile* nil)
@@ -254,6 +255,51 @@
                64)))
       (finally (d/close conn)))))
 
+(defn- replace-database!
+  []
+  (let [path      (:path *profile*)
+        next-path (str path ".new")]
+    (binding [*profile* (assoc *profile* :path next-path)]
+      (sql! "CREATE TABLE teams (id BIGINT PRIMARY KEY, name VARCHAR)"
+            "INSERT INTO teams VALUES (2, 'New')"))
+    ;; A replacement can have the same modification time as the old file.
+    (Files/setLastModifiedTime (.toPath (io/file next-path))
+                               (Files/getLastModifiedTime
+                                 (.toPath (io/file path))
+                                 (make-array java.nio.file.LinkOption 0)))
+    (Files/move (.toPath (io/file next-path))
+                (.toPath (io/file path))
+                (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE
+                                        StandardCopyOption/REPLACE_EXISTING]))))
+
+(deftest cached-instance-follows-atomic-replacement
+  (let [profile (assoc *profile* :idle-ms 60000)
+        mapping (accept ["main" "teams"] :teams :team/id {})
+        source  (duckdb/source mapping profile)
+        query   '[:find ?id :in $s :where [$s _ :team/id ?id]]]
+    (is (= #{[7] [8]} (d/q query source)))
+    (replace-database!)
+    (is (= #{[2]} (d/q query source)))))
+
+(deftest replacement-preserves-active-snapshots
+  (let [profile (jdbc/profile! transport/engine *profile*)
+        path    (:path profile)
+        mapping (accept ["main" "teams"] :teams :team/id {})
+        source  (duckdb/source mapping profile)
+        query   '[:find ?id :in $s :where [$s _ :team/id ?id]]
+        conn    (jdbc/connect! transport/engine profile)]
+    (try
+      (replace-database!)
+      (is (= :query-source/snapshot-lost (category #(d/q query source))))
+      (is (= 1 (transport/cached-sessions path)))
+      (with-open [stmt (.createStatement conn)
+                  rs   (.executeQuery stmt "SELECT min(id) FROM teams")]
+        (is (.next rs))
+        (is (= 7 (.getLong rs 1))))
+      (finally (jdbc/disconnect! transport/engine profile conn)))
+    (is (nil? (transport/cached-sessions path)))
+    (is (= #{[2]} (d/q query source)))))
+
 (deftest reuses-one-read-only-instance-per-file
   (let [path     (.getAbsolutePath (io/file (:path *profile*)))
         accepted (orders)
@@ -345,6 +391,65 @@
   [q & sources]
   (boolean (some #(= :relational-v1 (:policy %))
                  (:regions (apply d/explain {:run? false} q sources)))))
+
+(deftest delegated-count-skips-optional-statistics
+  (let [source (duckdb/source (orders) *profile*)
+        query  '{:find [(count ?e) .]
+                 :in [$s]
+                 :where [[$s ?e :order/team ?team]]}
+        capped #(assoc-in query [:query-source :limits :external-requests] %)]
+    (is (delegated? query source))
+    ;; Connect, validate columns and primary key, then execute the count.
+    (is (= 3 (d/q (capped 4) source)))
+    (is (= :query-source/limit (category #(d/q (capped 3) source))))))
+
+(deftest aggregates-check-the-size-of-contributing-text
+  (sql! "CREATE TABLE words (id BIGINT PRIMARY KEY, v VARCHAR, team INTEGER)"
+        (str "INSERT INTO words VALUES (1, 'abc', 7), (2, 'xyz', 7), "
+             "(3, 'abc', 8), (4, 'é', 8), (5, 'é', 8), (6, NULL, 9)"))
+  (let [mapping (accept ["main" "words"] :test/words :word/id
+                        {:word/v "v" :word/team "team"})
+        profile (assoc *profile* :max-row-bytes 2)
+        source  (duckdb/source mapping profile)
+        facts   (sql/source (dissoc transport/engine :relational)
+                            mapping profile)
+        normal  (duckdb/source mapping *profile*)
+        query   '{:find [(count ?v)] :in [$s]
+                  :where [[$s ?e :word/v ?v]]}
+        by-team (update query :where conj '[$s ?e :word/team ?t])]
+    (doseq [[q expected]
+            [[query #{[3]}]
+             [(assoc query :find '[(count ?e)]) #{[5]}]
+             [(assoc by-team :find '[(count ?t)]) #{[2]}]
+             [(assoc by-team :find '[(count ?t)] :with '[?v]) #{[4]}]
+             [(assoc by-team :find '[?t (count-distinct ?v)]) #{[7 2] [8 2]}]
+             ['[:find (count ?e) :in $s :where [$s ?e :word/v _]] #{[5]}]]]
+      (is (delegated? q source))
+      (is (= expected (set (d/q q normal))))
+      (doseq [s [facts source]]
+        (is (= :query-source/limit (category #(d/q q s))) (pr-str q))))
+    (testing "only matching rows contribute and the limit is in UTF-8 bytes"
+      (let [q    (update query :where conj '[(= ?v "é")])
+            tiny (duckdb/source mapping (assoc profile :max-row-bytes 1))]
+        (is (delegated? q source))
+        (is (= #{[1]} (set (d/q q source))))
+        (is (= :query-source/limit (category #(d/q q tiny))))))))
+
+(deftest aggregates-check-text-keys-only-when-read
+  (sql! "CREATE TABLE items (id VARCHAR PRIMARY KEY, n INTEGER)"
+        "INSERT INTO items VALUES ('abc', 1)")
+  (let [mapping (accept ["main" "items"] :test/items :item/id {:item/n "n"})
+        profile (assoc *profile* :max-row-bytes 2)
+        source  (duckdb/source mapping profile)
+        facts   (sql/source (dissoc transport/engine :relational)
+                            mapping profile)
+        named   '[:find (count ?n) . :in $s :where [$s ?e :item/n ?n]]
+        ignored '[:find (count ?n) . :in $s :where [$s _ :item/n ?n]]]
+    (is (delegated? named source))
+    (is (delegated? ignored source))
+    (doseq [s [facts source]]
+      (is (= :query-source/limit (category #(d/q named s))))
+      (is (= 1 (d/q ignored s))))))
 
 (deftest delegates-joins-and-aggregates-with-core-semantics
   (sql!

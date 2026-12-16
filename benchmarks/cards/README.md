@@ -137,6 +137,8 @@ that completed matched the oracle. "Raised" means the task passed only with
 | `m6`, all tasks, 2026-12-15 | all but b-a1 and c11 (rules) | b-a1, c11 (rules) | none |
 | `m24`, all tasks, 2026-12-15 | all but b-a1; p2a 1.6 s as one `DISTINCT` | b-a1 | none |
 | c14, c15 (F10), after the native anti-join and `:having` fixes | `m1`, `m6`, `m24`: c14 0.34, 1.8, 2.2 s; c15 0.6 s | none | none |
+| c13, c14, `txn-place` bodies in one scan (F13) | `m1`, `m6`, `m24`: c13 2.9, 3.9, 9.1 s (SQL 0.35, 2.8, 2.7 s); c14 0.36, 1.8, 2.2 s | none | none |
+| c13, c14, one probe per bounded hash join | `m24`: c13 8.2 s (expanded 12.2 s), c14 2.2 s (SQL 2.6, 0.6 s) | none | none |
 
 Findings for the engine:
 
