@@ -6,7 +6,7 @@ labels, assignees, and other fields through keyed lookups. Repository listings,
 search, and pagination are not supported.
 
 Add `org.clojars.huahaiy/datalevin-federation-github` and `datalevin/datalevin`
-at version `1.2.11`. The adapter uses the issues endpoint for both issues and
+at version `1.2.13`. The adapter uses the issues endpoint for both issues and
 pull requests and sends REST API version `2026-03-10`.
 [Dependency and JVM setup](../README.md#getting-started)
 

@@ -113,7 +113,7 @@ passes.
 ## Requirements
 
 - Linux or macOS, Python **3.12+**, Clojure CLI, and **Java 21** for the benchmark
-  client. Use the matching Datalevin **1.2.11 checkout** at
+  client. Use the matching Datalevin **1.2.13 checkout** at
   `../datalevin` and follow the [checkout/build instructions](../../README.md#develop-from-a-checkout).
 - An existing PostgreSQL JOB database with primary keys, foreign-key lookup
   indexes, and collected statistics. Use a SELECT-only account where available.

@@ -4,6 +4,12 @@ The SQLite adapter reads primary-key tables in a local SQLite database file.
 Datalevin can scan columns, look up keys, and join SQLite facts with native
 data or another source in the same `d/q` call.
 
+## Install
+
+Add `org.clojars.huahaiy/datalevin-federation-sqlite` and `datalevin/datalevin`
+at version `1.2.13`. See [Getting started](../README.md#getting-started) for
+the JVM options.
+
 ## Try it from the checkout
 
 Start a REPL with the optional SQLite JDBC driver.

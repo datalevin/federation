@@ -5,6 +5,12 @@ Use the `tech.ml.dataset` adapter to query an application-owned dataset with
 The adapter scans the mapped columns in bounded batches and looks up rows by
 key through an index built when the source is created.
 
+## Install
+
+Add `org.clojars.huahaiy/datalevin-federation-tmd` and `datalevin/datalevin`
+at version `1.2.13`. See [Getting started](../README.md#getting-started) for
+the JVM options.
+
 ## Try it from the checkout
 
 Start a REPL with the optional `tech.ml.dataset` dependency.

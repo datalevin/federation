@@ -6,7 +6,7 @@ It supports scans, key and value lookups, and SQL delegation for eligible
 filters, joins, and aggregates.
 
 Add `org.clojars.huahaiy/datalevin-federation-postgres` and `datalevin/datalevin`
-at version `1.2.11`. The adapter includes the PostgreSQL JDBC driver.
+at version `1.2.13`. The adapter includes the PostgreSQL JDBC driver.
 [Dependency and JVM setup](../README.md#getting-started)
 
 ## Discover, accept, and query

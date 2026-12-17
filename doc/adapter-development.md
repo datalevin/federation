@@ -2,7 +2,7 @@
 
 This guide is for authors adding an external data source to Datalevin. It
 describes embedded JVM execution with SPI revision **2** and accepted mapping
-representation **2**, targeting Datalevin **1.2.11**. The SPI was introduced in
+representation **2**, targeting Datalevin **1.2.13**. The SPI was introduced in
 1.2.8; same-entity fusion and boxed-integer interoperability require 1.2.9. See
 the [version compatibility table](../../datalevin/doc/query-source-spi.md#version-compatibility)
 and develop against matching Datalevin and `datalevin-federation` builds.
@@ -15,8 +15,8 @@ behavior, and the [signoff report](../../datalevin/doc/measurements/federation-s
 records the tested scope. Links into `../../datalevin` assume sibling checkouts.
 See the [next source adapters](../federation.md#next-source-adapters) for
 implementation priorities.
-PostgreSQL's current relational extensions require Datalevin 1.2.11; the
-1.2.9 fusion baseline does not imply those capabilities.
+Datalevin 1.2.11 introduced the relational extensions used by PostgreSQL.
+Use Datalevin 1.2.13 with the 1.2.13 PostgreSQL adapter.
 
 ## Choose the first supported access
 

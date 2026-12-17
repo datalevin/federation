@@ -4,7 +4,7 @@ Datalevin federation lets one Datalog query join native Datalevin data with
 PostgreSQL, file exports, APIs, or application-owned data. Adapters map
 external records to entities and attributes that `d/q` can read directly.
 
-The published federation modules are available on Clojars at **1.2.11** for
+The published federation modules are available on Clojars at **1.2.13** for
 embedded JVM applications. [Published modules](#modules)
 
 ## Getting started
@@ -13,8 +13,8 @@ Use Java 21 or newer and the Clojure CLI. Save this as `deps.edn` in a new
 directory, or add the dependencies and alias to your existing project.
 
 ```edn
-{:deps {datalevin/datalevin {:mvn/version "1.2.11"}
-        org.clojars.huahaiy/datalevin-federation-file {:mvn/version "1.2.11"}}
+{:deps {datalevin/datalevin {:mvn/version "1.2.13"}
+        org.clojars.huahaiy/datalevin-federation-file {:mvn/version "1.2.13"}}
  :aliases {:datalevin/jvm
            {:jvm-opts ["--add-opens=java.base/java.nio=ALL-UNNAMED"
                        "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED"
@@ -37,9 +37,9 @@ launchers, use the same JVM flags. [Modules](#modules) · [Datalevin runtime set
 | Source | Supported access |
 | --- | --- |
 | [PostgreSQL](postgres/README.md) | Tables with primary keys, views with declared keys, partitioned tables, and RLS-protected tables; eligible filters, joins, and aggregates execute in SQL. |
-| [DuckDB](duckdb/README.md) | Read-only local tables with primary keys, streaming attribute scans, and key lookups. Available from the checkout. |
-| [SQLite](sqlite/README.md) | Read-only local tables with primary keys, streaming attribute scans, and key lookups. Available from the checkout. |
-| [`tech.ml.dataset`](tmd/README.md) | Typed columns from an in-memory dataset with caller-declared row keys. Available from the checkout. |
+| [DuckDB](duckdb/README.md) | Read-only local tables with primary keys, streaming attribute scans, and key lookups. |
+| [SQLite](sqlite/README.md) | Read-only local tables with primary keys, streaming attribute scans, and key lookups. |
+| [`tech.ml.dataset`](tmd/README.md) | Typed columns from an in-memory dataset with caller-declared row keys. |
 | [EDN Lines files](file/README.md) | Verified snapshots of exports, with scalar, collection, and reference attributes. |
 | [CSV files](file/README.md#query-csv-and-json-lines) | Verified snapshots of headered UTF-8 CSV files, with typed scalar attributes. |
 | [JSON Lines files](file/README.md#query-csv-and-json-lines) | Verified snapshots of UTF-8 JSON object files, with nested paths and collection attributes. |
@@ -71,7 +71,7 @@ rules. A bound `not` or `not-join` can check for an absent fact. [Absence exampl
 
 ## Join GitHub issues with local priorities
 
-Add `org.clojars.huahaiy/datalevin-federation-github` at version `1.2.11` to
+Add `org.clojars.huahaiy/datalevin-federation-github` at version `1.2.13` to
 your dependencies. Declare the repository and fields you want to query, then
 create a source with your runtime credentials. The source UUID identifies the
 GitHub installation. Allocate and persist your own UUID for your application.
@@ -200,22 +200,25 @@ error includes `:category`, it identifies which budget the query hit.
 
 ## Modules
 
-All modules share Datalevin's release version, starting with `1.2.11`, and the
-Maven group `org.clojars.huahaiy`:
+All modules use the Maven group `org.clojars.huahaiy` and share Datalevin's
+release version.
 
 | Artifact | Purpose |
 | --- | --- |
-| [datalevin-federation-core](https://clojars.org/org.clojars.huahaiy/datalevin-federation-core/versions/1.2.11) | Mappings, entity identities, and saved definitions. |
-| [datalevin-federation-local](https://clojars.org/org.clojars.huahaiy/datalevin-federation-local/versions/1.2.11) | Application-owned fact sources. |
-| [datalevin-federation-github](https://clojars.org/org.clojars.huahaiy/datalevin-federation-github/versions/1.2.11) | GitHub work-item lookups, including core. |
-| [datalevin-federation-file](https://clojars.org/org.clojars.huahaiy/datalevin-federation-file/versions/1.2.11) | EDN Lines exports and shared file snapshot runtime, including core. |
-| [datalevin-federation-csv](https://clojars.org/org.clojars.huahaiy/datalevin-federation-csv/versions/1.2.11) | Headered CSV exports with typed columns, including the file module. |
-| [datalevin-federation-jsonl](https://clojars.org/org.clojars.huahaiy/datalevin-federation-jsonl/versions/1.2.11) | JSON Lines exports with nested fields and arrays, including the file module. |
-| [datalevin-federation-postgres](https://clojars.org/org.clojars.huahaiy/datalevin-federation-postgres/versions/1.2.11) | PostgreSQL access, including core and the JDBC driver. |
+| [datalevin-federation-core](https://clojars.org/org.clojars.huahaiy/datalevin-federation-core/versions/1.2.13) | Mappings, entity identities, and saved definitions. |
+| [datalevin-federation-local](https://clojars.org/org.clojars.huahaiy/datalevin-federation-local/versions/1.2.13) | Application-owned fact sources. |
+| [datalevin-federation-github](https://clojars.org/org.clojars.huahaiy/datalevin-federation-github/versions/1.2.13) | GitHub work-item lookups, including core. |
+| [datalevin-federation-file](https://clojars.org/org.clojars.huahaiy/datalevin-federation-file/versions/1.2.13) | EDN Lines exports and shared file snapshot runtime, including core. |
+| [datalevin-federation-csv](https://clojars.org/org.clojars.huahaiy/datalevin-federation-csv/versions/1.2.13) | Headered CSV exports with typed columns, including the file module. |
+| [datalevin-federation-jsonl](https://clojars.org/org.clojars.huahaiy/datalevin-federation-jsonl/versions/1.2.13) | JSON Lines exports with nested fields and arrays, including the file module. |
+| [datalevin-federation-postgres](https://clojars.org/org.clojars.huahaiy/datalevin-federation-postgres/versions/1.2.13) | PostgreSQL access, including core and the JDBC driver. |
+| [datalevin-federation-sql](https://clojars.org/org.clojars.huahaiy/datalevin-federation-sql/versions/1.2.13) | Shared SQL support for DuckDB and SQLite, including core. |
+| [datalevin-federation-duckdb](https://clojars.org/org.clojars.huahaiy/datalevin-federation-duckdb/versions/1.2.13) | DuckDB tables, including the SQL module and JDBC driver. |
+| [datalevin-federation-sqlite](https://clojars.org/org.clojars.huahaiy/datalevin-federation-sqlite/versions/1.2.13) | SQLite tables, including the SQL module and JDBC driver. |
+| [datalevin-federation-tmd](https://clojars.org/org.clojars.huahaiy/datalevin-federation-tmd/versions/1.2.13) | In-memory datasets, including core and tech.ml.dataset. |
 
 Datalevin has Maven `provided` scope. Your application declares the Datalevin
-runtime explicitly. Version 1.2.11 includes the relational query-source support
-required by PostgreSQL.
+runtime explicitly.
 
 ## Guides
 

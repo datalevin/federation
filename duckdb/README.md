@@ -5,6 +5,12 @@ through embedded Datalevin. It offers streaming attribute scans and
 parameterized primary-key lookups. Datalevin can join those facts with native
 data or another source in the same `d/q` call.
 
+## Install
+
+Add `org.clojars.huahaiy/datalevin-federation-duckdb` and `datalevin/datalevin`
+at version `1.2.13`. See [Getting started](../README.md#getting-started) for
+the JVM options.
+
 ## Try it from the checkout
 
 Set up the repository and start a REPL with the optional DuckDB dependency.

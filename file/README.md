@@ -192,12 +192,12 @@ without exposing paths or row values.
 ## Query CSV and JSON Lines
 
 Add the entries for the formats you use under `:deps` alongside
-`datalevin/datalevin` at `1.2.11`. The example below uses both adapters. Each
+`datalevin/datalevin` at `1.2.13`. The example below uses both adapters. Each
 includes the shared file module as a dependency. [Dependency and JVM setup](../README.md#getting-started)
 
 ```edn
-org.clojars.huahaiy/datalevin-federation-csv {:mvn/version "1.2.11"}
-org.clojars.huahaiy/datalevin-federation-jsonl {:mvn/version "1.2.11"}
+org.clojars.huahaiy/datalevin-federation-csv {:mvn/version "1.2.13"}
+org.clojars.huahaiy/datalevin-federation-jsonl {:mvn/version "1.2.13"}
 ```
 
 Start the REPL with `clojure -M:datalevin/jvm`. Both adapters use the same

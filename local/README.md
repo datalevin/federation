@@ -5,7 +5,7 @@ facts in memory and needs to expose them as a typed source. A query sees one
 immutable version of the facts. For ordinary tabular rows, you can pass them
 straight to `d/q` as a relation input. [CSV relation input example](../file/README.md#query-a-small-csv-as-rows)
 
-Add `org.clojars.huahaiy/datalevin-federation-local` at version `1.2.11` alongside
+Add `org.clojars.huahaiy/datalevin-federation-local` at version `1.2.13` alongside
 Datalevin. [Dependency and JVM setup](../README.md#getting-started)
 
 ## Create and query a source

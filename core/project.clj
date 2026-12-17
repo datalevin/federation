@@ -1,4 +1,4 @@
-(defproject org.clojars.huahaiy/datalevin-federation-core "1.2.11"
+(defproject org.clojars.huahaiy/datalevin-federation-core "1.2.13"
   :description
   "Shared semantic mapping and fingerprint contracts for Datalevin federation"
   :url "https://github.com/datalevin/federation"
@@ -6,7 +6,7 @@
   ;; The application supplies the matching Datalevin release. Development
   ;; links the sibling checkout through checkouts/datalevin; see README.
   :dependencies [[org.clojure/clojure "1.12.6"]
-                 [datalevin "1.2.11" :scope "provided"]]
+                 [datalevin "1.2.13" :scope "provided"]]
   :filespecs [{:type :path :path "../LICENSE"}]
   :jvm-opts ["--add-opens=java.base/java.lang=ALL-UNNAMED"
              "--add-opens=java.base/java.nio=ALL-UNNAMED"
